@@ -1,0 +1,33 @@
+# Gradle and Android Studio
+.gradle/
+.kotlin/
+.idea/
+*.iml
+local.properties
+build/
+**/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Local toolchains, logs and test artifacts
+*.log
+*.hprof
+*.apk
+*.aab
+*.idsig
+*.prof
+
+# Signing material stays outside the public repository
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+signing.properties
+.env
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
