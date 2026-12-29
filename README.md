@@ -7,6 +7,8 @@
 - 当前版本：`1.3.0`（`versionCode 8`）
 - 运行平台：PICO Spatial（Android 15 / API 35 及以上）
 - 网络权限：无；应用不申请 `INTERNET`
+- 公开仓库：<https://github.com/liangzhong122-hue/dafeiyu-butler>
+- 联系邮箱：`theseus55555@Foxmail.com`
 
 ## 功能
 
@@ -16,6 +18,11 @@
 - **视频文件**：按体积列出常见视频格式，支持勾选、全选、删除确认和刷新。
 - **其他大文件**：列出不小于 50 MiB、且不属于安装包或视频的普通文件，用于定位大型数据包、压缩包、镜像等。
 - **连续空间布局**：内容随窗口尺寸重新排布；在支持的 PICO 系统上可调整窗口比例，放大窗口以显示更多信息。
+
+## 文档
+
+- [发布手册](docs/PUBLISHING.md)：PICO VibeLab 平台工程要求、素材规范、送审流程、状态处理和版本清单。
+- [开发与维护指南](docs/DEVELOPMENT.md)：工程结构、扫描与删除逻辑、响应式布局、扩展入口、回归检查及各版本阶段回顾。
 
 ## 权限与删除说明
 
@@ -30,6 +37,8 @@
 ## 隐私
 
 PICO 空间清理不申请网络权限，不上传文件、应用列表或使用记录。扫描和统计均在本机完成。详见 [隐私说明](PRIVACY.md)。
+
+发布或素材相关问题可发邮件至 `theseus55555@Foxmail.com`，也可以在公开仓库提交 Issue。请勿在 Issue 中附带隐私文件路径或未公开的签名材料。
 
 ## 从源码构建
 
@@ -72,6 +81,9 @@ Windows：
 ├── gradle.properties
 ├── gradlew
 ├── gradlew.bat
+├── docs/
+│   ├── PUBLISHING.md
+│   └── DEVELOPMENT.md
 └── gradle/wrapper/
 ```
 

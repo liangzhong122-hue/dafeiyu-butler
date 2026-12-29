@@ -27,6 +27,9 @@ PICO 空间清理是一款本地存储管理工具，不申请网络访问权限
 
 ## 联系方式
 
-如对隐私处理有疑问，请通过本项目 GitHub Issues 联系开发者：
+如对隐私处理有疑问，可通过以下方式联系开发者：
 
-<https://github.com/liangzhong122-hue/pico-space-cleaner/issues>
+- 邮箱：`theseus55555@Foxmail.com`
+- GitHub Issues：<https://github.com/liangzhong122-hue/dafeiyu-butler/issues>
+
+为保护隐私，请勿在公开 Issue 中提交个人文件路径、签名材料或账号凭据。

@@ -1,0 +1,171 @@
+# 开发与维护指南
+
+本文面向继续维护 **PICO 空间清理**。先读 [发布手册](PUBLISHING.md) 了解上传和签名边界，再按本文修改代码。
+
+## 1. 定位和不可破坏的约束
+
+应用帮助 PICO Space Pro 用户查看内部存储、应用占用排行，以及共享存储里的安装包、视频和其他大文件。**无 `INTERNET` 权限是产品设计约束**：后续增加云同步、统计上报、广告、远程配置或 WebView 都会改变隐私承诺，应作为独立产品决策处理。
+
+应用读取的信息不应写入磁盘或上传；扫描结果仅保存在当前进程。文件删除只针对用户明确勾选的共享存储文件；应用清理始终引导到系统页面，不直接强清其他应用数据。
+
+包名 `com.picospace.cleaner` 首次公开后不可更换。每次送审用新 commit 和递增版本号。平台上架构建由 PICO 云端签名；仓库 release 保持未签名。
+
+## 2. 工程地图
+
+```text
+app/src/main/
+├── AndroidManifest.xml
+├── java/com/picospace/cleaner/
+│   ├── SpatialApplication.kt      Application()，启动 Spatial mainApp
+│   ├── Main.kt                   DefaultWindowContainer + AndroidView 宿主
+│   ├── SpatialMainActivity.kt    生命周期桥接与宿主尺寸变化
+│   ├── CleanerPanel.java          主要界面、导航、列表、详情、删除交互
+│   ├── StorageScanner.java        应用统计与共享存储扫描
+│   ├── Models.java                AppStat / FileItem / ScanResult
+│   └── UiKit.java                 颜色、dp/sp、圆角背景、按钮等绘制工具
+└── res/
+    ├── drawable/                  启动图标、Dialog 背景
+    └── values/                    颜色、名称、主题
+```
+
+运行时链路：
+
+```text
+SpatialApplication.onCreate
+  → mainApp(scope)
+    → DefaultWindowContainer(minWidth = 880.dp, minHeight = 520.dp)
+      → CleanerSpatialHost
+        → AndroidView(factory = CleanerPanel)
+          → Java 程序化 View 树
+            → StorageScanner：汇总存储、应用、文件
+            → 5 个 ScrollView 页面 + 侧栏导航
+
+SpatialMainActivity
+  → onResume(): panel.onHostResume()
+  → onConfigurationChanged(): panel.rebuildForHost()
+  → onDestroy(): panel.dispose()
+```
+
+界面不是 Jetpack Activity XML：**Compose 只负责 PICO Spatial 原生窗口宿主，绝大多数 UI 是 `CleanerPanel` 里直接 new 的 Android View。** 调样式通常改 Java 文件，不必先重写 Compose。
+
+## 3. 数据模型与扫描逻辑
+
+### 3.1 应用占用
+
+`StorageScanner.scanApps()` 通过 `PackageManager.getInstalledApplications()` 取得应用，再通过 `StorageStatsManager.queryStatsForPackage()` 读取系统统计的安装包、数据、缓存大小；必要时回退到 UID 查询或 sourceDir 长度。`AppStat.totalBytes` 为三项之和，`statsAvailable=false` 表示只有降级数据，界面不应把它显示成精确的三项统计。
+
+`userApp` 区分用户应用和系统应用；默认列表只展示用户应用，并可切换系统应用。排序为总量降序、名称次序。应用缓存清理调用系统应用信息页，不调用其他应用的隐藏 API 直接删除数据。
+
+### 3.2 文件扫描
+
+`StorageScanner.scanFiles()` 从外部共享存储根遍历，跳过 `Android/data`、`Android/obb` 等不可遍历区域，只收普通、正大小文件：
+
+1. 扩展名属于 APK／APKS／XAPK 的归安装包；普通 APK 尝试解析名称、包名和版本。
+2. 属于视频扩展名的归视频。
+3. 其余且大小不低于 50 MiB 的归其他大文件。
+4. 每类按大小降序；记录不可读目录数量及耗时，不因个别文件失败终止整次扫描。
+
+`KIND_APK=1`、`KIND_VIDEO=2`、`KIND_OTHER=3`。`ScanResult.listFor(kind)` 返回对应列表。调整阈值在 `StorageScanner.OTHER_MIN_BYTES`／`OTHER_MIN_LABEL` 及 README 同步；新增扩展名改 `APK_EXT`／`VIDEO_EXT`。判定有先后优先级，新类型不要与现有类别歧义重叠。
+
+应用系统统计和共享存储扫描是不同口径，不能直接相加冒充已用空间。总览的「已用／可用／总计」来自系统存储统计；应用统计和文件扫描应继续在界面里分开标注。
+
+### 3.3 删除路径
+
+`CleanerPanel.performDelete()` 只处理当前勾选的 `FileItem`，先确认 `MANAGE_EXTERNAL_STORAGE` 权限，再逐项 `File.delete()`，根据实际结果更新释放大小、列表、统计和选中集合；视频删除后通知媒体库刷新，失败项单独汇总。不要改成「扫描后静默全删」。
+
+应用列表的「清理缓存」只打开系统页面。文件扫描不会写入或移动文件。涉及删除的自动化验收必须只使用临时建立的测试文件。
+
+## 4. 界面布局与扩展入口
+
+`CleanerPanel.configureLayout()` 根据宿主宽高和 density 计算布局，并用 `layoutSignature` 避免相同尺寸重复重建：
+
+- 宽度至少 980 dp 时启用左右分栏：左侧文件列表，右侧详情；否则文件详情用 Dialog。
+- 分栏时右侧约占内容宽度 42%，列表区约占 58%；窗口加宽会增加右侧可读区域，窗口加高会增加可视条目数。
+- 宽屏列表按可用宽度切换 1／2／3 列。
+- 较窄或较矮时启用紧凑顶栏和较窄侧栏；最小窗口由 `Main.kt` 约束为 880 × 520 dp。
+- `SpatialMainActivity.onConfigurationChanged()` 和宿主 `onSizeChanged()` 都会触发重新配置。
+
+常用的五个入口在 `CleanerPanel` 顶部以 `TAB_OVERVIEW` 至 `TAB_OTHER` 表示，相关位置包括侧栏构建、标题／内容切换、导航选中态和页面切换。**新增或调整入口时不要只改一个 switch。**
+
+常见维护任务：
+
+- **改文案、颜色、间距**：`CleanerPanel`、`UiKit`、`res/values/*`。版本号建议从 `BuildConfig.VERSION_NAME` 读取；当前侧栏 `APP_VERSION` 硬编码滞后，是下一版应修的已知问题。
+- **改应用详情字段**：从 `AppStat` 与 `StorageScanner` 开始，再改 `CleanerPanel` 的应用详情 inspector／dialog。保持系统统计缺失时的降级显示。
+- **改文件详情或删除交互**：看 `updateFileInspector()`、`buildFileInspector()`、`performDelete()`；分栏和 Dialog 两条显示路径都需一起改。
+- **加一种可清理文件**：先扩展模型和扫描器，再处理分类、图标色、页面、详情、选择集合、删除后刷新和 README；确认与 APK、视频的优先级。
+- **加扫描字段**：从 `StorageScanner` 的不可变结果开始，避免在 Adapter 的 `getView()` 内做磁盘、PackageManager 或大量 I/O。
+- **改空间窗口**：`Main.kt` 负责原生窗口容器，`SpatialMainActivity` 负责宿主生命周期。PICO 的窗口尺寸、最小宽高、纵横比和标题栏由系统及 WindowContainer 元数据控制；应用适配的是系统允许的窗口范围，不应宣称能绕过系统限制任意缩放。
+- **适配新系统版本**：先复核 VibeLab 的 compileSdk/targetSdk/AGP/JDK 要求，再在 PICO Space Pro 验证权限、文件访问、窗口重建及删除流程。
+
+### 性能与线程
+
+扫描和重活不放在主线程；`CleanerPanel` 使用后台 executor 并在主线程更新 UI。后续如果引入协程或新线程池，要在面板销毁时取消，防止回写已销毁 View。大列表当前是程序化 View／适配器方案，新增频繁扫描前先测量耗时、内存和垃圾回收，不要在主线程做递归目录统计。
+
+## 5. 构建、安装与测试
+
+要求：JDK 17+（本次本机用 21 构建）、Android SDK Platform 35、Build-Tools 36.0.0、Gradle 8.13 Wrapper、可访问 Google Maven、Maven Central、Gradle Plugin Portal、PICO 的 Volcengine Maven。`ANDROID_HOME` 由开发者本机环境提供；`local.properties` 不入库。
+
+```powershell
+cd <仓库根目录>
+./gradlew.bat assembleRelease
+```
+
+仓库 release 不签名，产物在 `app/build/outputs/apk/release/`。要直接安装，用仓库外的本地签名密钥完成 zipalign 和 `apksigner`；GitHub Release 的已签名 APK 不应自动回写进源码目录。
+
+头显调试可经 ADB：
+
+```powershell
+adb install -r <已签名的兼容 APK>
+adb shell pm grant com.picospace.cleaner android.permission.MANAGE_EXTERNAL_STORAGE
+adb shell appops set com.picospace.cleaner GET_USAGE_STATS allow
+adb shell am force-stop com.picospace.cleaner
+adb shell am start -W -n com.picospace.cleaner/.SpatialMainActivity
+```
+
+仓库目前只保存源码与构建配置，不包含签名密钥或自动化发布工作流。对外发布时由 VibeLab 或开发者本机在干净环境执行 release 构建；遇到 SDK 写入警告时优先检查 SDK 是否可写，不要为通过构建改坏版本要求。
+
+## 6. 回归检查清单
+
+- 应用库图标、名称与窗口默认尺寸正常；默认窗口及最小窗口下侧栏五项都可点到。
+- 总览数据与系统设置趋势一致；应用统计、安装包、视频按各自口径显示，不混成错误总数。
+- 应用排序、用户／系统切换、详情三项、无统计降级、系统应用信息跳转。
+- 文件列表每类都能打开；选中、全选／取消、底部计数、详情和返回不串状态。
+- 拉宽窗口：右侧详情区域扩展、图标／字段不重叠；拉高窗口：列表可见行数增加；缩窄时切换 Dialog，不崩溃、不出现被裁切的必要按钮。
+- 重新进入 App、旋转／调整窗口、后台恢复后不空白；不因重复重建出现多个扫盘任务。
+- 每次涉及删除的测试只建立临时测试文件，检查确认框的路径与数量、实际删除、释放大小、失败提示、刷新和媒体库；不拿用户原文件做破坏性测试。
+- 拒绝权限时提示和引导正确；应用仍不申请 INTERNET；应用自身崩溃／性能日志和内部路径不入库。
+
+## 7. 空间清理阶段路线回顾
+
+### 阶段 A：检查 PICO 的真实占用
+
+先只读检查 PICO Space Pro 的文件与系统统计：区分内部存储已用、应用统计（含应用数据与缓存）、共享存储 APK、视频及其他大文件。实测存储总量约 209 GiB，主要压力来自应用统计口径，而普通文件合计小得多。这一阶段确定了产品不能只做「按文件大小删文件」，需要同时展示应用数据和统计口径。
+
+### 阶段 B：原生实用工具 v1.0.x
+
+做成纯本地 Java Android 应用：总览、应用排行／详情、三类文件列表、勾选确认删除。v1.0.1 到 v1.0.2 修正了侧栏、显示和交互，v1.0.3 又调整信息栏宽度与自适应；每版都用真实 PICO 设备安装、授权、检查与必要删除测试。这个阶段的教训是：在头显视场里，固定宽度和忽略最小窗口的界面会挤掉必要操作。
+
+### 阶段 C：v1.1.0，接到 PICO Spatial 原生窗口
+
+将界面托管到 PICO Spatial SDK 的 `DefaultWindowContainer` 与 Compose `AndroidView`，保留 Java View 内核以降低重写风险；增加原生窗口元数据、启动 Activity、生命周期和尺寸变化桥接。此阶段确认通过官方组件构建、能在头显运行，但窗口比例变化时仍可能沿用旧布局。
+
+### 阶段 D：v1.2.0，响应式布局
+
+按宿主可用宽高动态配置：宽屏启用右侧常驻详情、窄屏回退 Dialog；高窗口容纳更多条目；布局签名控制重建。验证了多个宽高比例与窗口恢复。局限是程序化 View 的固定行高、最小窗口、侧栏和 PICO 系统窗口上限；它适应当前可获得的尺寸，不等于自由缩放任何内容。
+
+### 阶段 E：v1.3.0，公开发布与平台送审
+
+整理成可公开构建的 Gradle 工程：升级到平台要求的 Wrapper／AGP，release 构建不携带签名，清除 keystore 路径、token、本机路径和内部日志；保留第三方许可证与隐私说明。建立公开仓库、制作商店图标／封面／详情图，上传 PICO VibeLab 草稿并送审。平台锁定源 commit，云端重构建，不接收本地上架 APK。
+
+本次公开发布产物链：
+
+- 提交 `1c5dfce28367c0974a3d97b39c180136a41a63ca` 对应源码与 GitHub `v1.3.0` Release。
+- 另用仓库外密钥给 release 构建签名，生成可直接安装的 `PICO-Space-Cleaner-v1.3.0.apk`，发布前复核签名和版本。
+- PICO VibeLab 对应 `PICO 空间清理` 的独立上架记录；构建通过后进入人工审核。GitHub Release 发布不等于 PICO 商店已经上架。
+
+### 下一版优先事项
+
+1. 修复界面侧栏硬编码 `v1.2.0`，让显示版本由构建配置生成。
+2. 对外联系邮箱专用 `theseus55555@Foxmail.com`；本次已送审的历史版本中的材料邮箱保持不变，下一版本使用新邮箱。
+3. 增加自动化扫描逻辑测试（扩展名归类、最小阈值、排序、缺失统计降级、权限失败）和布局黄金检查，减少只靠人工点按回归。
+4. 若功能继续增长，再把 `CleanerPanel` 按页面／详情／删除控制器拆分，保持无网权限和现有数据行为，不为了架构而重写可用界面。
