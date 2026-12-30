@@ -20,11 +20,12 @@ app/src/main/
 │   ├── Main.kt                   DefaultWindowContainer + AndroidView 宿主
 │   ├── SpatialMainActivity.kt    生命周期桥接与宿主尺寸变化
 │   ├── CleanerPanel.java          主要界面、导航、列表、详情、删除交互
+│   ├── StorageOverviewBar.java    总览构成粗条：分色、比例与图例绘制
 │   ├── StorageScanner.java        应用统计与共享存储扫描
 │   ├── Models.java                AppStat / FileItem / ScanResult
 │   └── UiKit.java                 颜色、dp/sp、圆角背景、按钮等绘制工具
 └── res/
-    ├── drawable/                  启动图标、Dialog 背景
+    ├── drawable/                  位图应用图标、Dialog 背景
     └── values/                    颜色、名称、主题
 ```
 
@@ -38,7 +39,7 @@ SpatialApplication.onCreate
         → AndroidView(factory = CleanerPanel)
           → Java 程序化 View 树
             → StorageScanner：汇总存储、应用、文件
-            → 5 个 ScrollView 页面 + 侧栏导航
+              → 5 个 ScrollView 页面 + 总览构成条 + 侧栏导航
 
 SpatialMainActivity
   → onResume(): panel.onHostResume()
@@ -54,7 +55,7 @@ SpatialMainActivity
 
 `StorageScanner.scanApps()` 通过 `PackageManager.getInstalledApplications()` 取得应用，再通过 `StorageStatsManager.queryStatsForPackage()` 读取系统统计的安装包、数据、缓存大小；必要时回退到 UID 查询或 sourceDir 长度。`AppStat.totalBytes` 为三项之和，`statsAvailable=false` 表示只有降级数据，界面不应把它显示成精确的三项统计。
 
-`userApp` 区分用户应用和系统应用；默认列表只展示用户应用，并可切换系统应用。排序为总量降序、名称次序。应用缓存清理调用系统应用信息页，不调用其他应用的隐藏 API 直接删除数据。
+`userApp` 区分用户应用和系统应用；默认列表只展示用户应用，并可切换系统应用。应用占用支持总占用、安装包、应用数据、缓存四种数值降序以及应用名称升序；「名称」按忽略大小写的显示名升序比较。切换排序会重建排行行，但保留当前选中应用并同步右侧详情。应用缓存清理调用系统应用信息页，不调用其他应用的隐藏 API 直接删除数据。
 
 ### 3.2 文件扫描
 
@@ -67,7 +68,9 @@ SpatialMainActivity
 
 `KIND_APK=1`、`KIND_VIDEO=2`、`KIND_OTHER=3`。`ScanResult.listFor(kind)` 返回对应列表。调整阈值在 `StorageScanner.OTHER_MIN_BYTES`／`OTHER_MIN_LABEL` 及 README 同步；新增扩展名改 `APK_EXT`／`VIDEO_EXT`。判定有先后优先级，新类型不要与现有类别歧义重叠。
 
-应用系统统计和共享存储扫描是不同口径，不能直接相加冒充已用空间。总览的「已用／可用／总计」来自系统存储统计；应用统计和文件扫描应继续在界面里分开标注。
+应用系统统计和共享存储扫描是不同口径，不能直接把原始数值相加冒充已用空间。总览的「已用／可用／总计」来自系统存储统计；应用统计和文件扫描继续在界面里分开标注。
+
+`StorageOverviewBar` 将同一快照内的应用、安装包、视频、其他大文件与未细分部分画到加粗的圆角构成条上。可用去向之和超过系统已用时，按比例缩放到已用宽度，避免色段溢出；不足时以中性色「未细分」补齐，不用其他口径的数字填补差额。应用、安装包、视频卡片的颜色与图例、详情页占位条一致；色段只表达相对占比，点击目标由总览卡片提供。没有对应文件时该项占比为 0%，但仍然保留图例。
 
 ### 3.3 删除路径
 
@@ -89,7 +92,8 @@ SpatialMainActivity
 
 常见维护任务：
 
-- **改文案、颜色、间距**：`CleanerPanel`、`UiKit`、`res/values/*`。版本号建议从 `BuildConfig.VERSION_NAME` 读取；当前侧栏 `APP_VERSION` 硬编码滞后，是下一版应修的已知问题。
+- **改文案、颜色、间距**：`CleanerPanel`、`UiKit`、`StorageOverviewBar`、`res/values/*`。侧栏和总览版本号由 `BuildConfig.VERSION_NAME` 生成，不再手改 Java 中的版本字面量。
+- **改总览构成条**：`StorageOverviewBar` 只负责绘制；数值来自 `CleanerPanel` 的同一份快照。调整配色须同时检查概览卡片、图例和详情页的视觉对应关系，并保留不足已用时的灰色校验口径。
 - **改应用详情字段**：从 `AppStat` 与 `StorageScanner` 开始，再改 `CleanerPanel` 的应用详情 inspector／dialog。保持系统统计缺失时的降级显示。
 - **改文件详情或删除交互**：看 `updateFileInspector()`、`buildFileInspector()`、`performDelete()`；分栏和 Dialog 两条显示路径都需一起改。
 - **加一种可清理文件**：先扩展模型和扫描器，再处理分类、图标色、页面、详情、选择集合、删除后刷新和 README；确认与 APK、视频的优先级。
@@ -127,8 +131,9 @@ adb shell am start -W -n com.picospace.cleaner/.SpatialMainActivity
 ## 6. 回归检查清单
 
 - 应用库图标、名称与窗口默认尺寸正常；默认窗口及最小窗口下侧栏五项都可点到。
-- 总览数据与系统设置趋势一致；应用统计、安装包、视频按各自口径显示，不混成错误总数。
-- 应用排序、用户／系统切换、详情三项、无统计降级、系统应用信息跳转。
+- 总览数据与系统设置趋势一致；构成条加粗、分色和图例正确，已知去向大于系统已用统计时不会溢出；应用、安装包、视频、其他大文件卡片分别跳到正确栏目。
+- 应用占用五种排序的按钮文案、降序／升序和前后行顺序正确；切换排序后选中项与右侧详情不丢失；再核对用户／系统切换、无统计降级、系统应用信息跳转。
+- 侧栏、总览显示版本号来自构建配置；应用库图标与包内启动图标一致，发布素材没有混入废弃人物草稿。
 - 文件列表每类都能打开；选中、全选／取消、底部计数、详情和返回不串状态。
 - 拉宽窗口：右侧详情区域扩展、图标／字段不重叠；拉高窗口：列表可见行数增加；缩窄时切换 Dialog，不崩溃、不出现被裁切的必要按钮。
 - 重新进入 App、旋转／调整窗口、后台恢复后不空白；不因重复重建出现多个扫盘任务。
@@ -163,9 +168,12 @@ adb shell am start -W -n com.picospace.cleaner/.SpatialMainActivity
 - 另用仓库外密钥给 release 构建签名，生成可直接安装的 `PICO-Space-Cleaner-v1.3.0.apk`，发布前复核签名和版本。
 - PICO VibeLab 对应 `PICO 空间清理` 的独立上架记录；构建通过后进入人工审核。GitHub Release 发布不等于 PICO 商店已经上架。
 
-### 下一版优先事项
+### 阶段 F：v1.4.0，总览跳转、应用排序与品牌整理
 
-1. 修复界面侧栏硬编码 `v1.2.0`，让显示版本由构建配置生成。
-2. 对外联系邮箱专用 `theseus55555@Foxmail.com`；本次已送审的历史版本中的材料邮箱保持不变，下一版本使用新邮箱。
-3. 增加自动化扫描逻辑测试（扩展名归类、最小阈值、排序、缺失统计降级、权限失败）和布局黄金检查，减少只靠人工点按回归。
-4. 若功能继续增长，再把 `CleanerPanel` 按页面／详情／删除控制器拆分，保持无网权限和现有数据行为，不为了架构而重写可用界面。
+总览增加分色粗条、图例和四张可点击卡片；应用排行支持五种排序并保留选中详情；侧栏和总览改为从 `BuildConfig.VERSION_NAME` 显示版本。应用图标沿用青绿色存储柱与金色星芒的原图，由矢量源生成位图并与启动资源同步。PICO VibeLab 素材统一更新为 v1.4.0，联系邮箱保持 `theseus55555@Foxmail.com`。真机验收覆盖卡片跳转、五排序及 TV 详情连续性；涉及安装的版本标识与最终发布 ID 的差异见发布记录。
+
+### 后续优先事项
+
+1. 增加自动化扫描逻辑测试（扩展名归类、最小阈值、排序、缺失统计降级、权限失败）和布局黄金检查，减少只靠人工点按回归。
+2. 若功能继续增长，再把 `CleanerPanel` 按页面／详情／删除控制器拆分，保持无网权限和现有数据行为，不为了架构而重写可用界面。
+3. 每次正式发布同时核对包名、窗口容器 ID、签名证书和发布素材；v1.4.0 的正式包与真机验收包使用不同签名，不要让测试 ID 进入正式构建。

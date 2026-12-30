@@ -57,7 +57,7 @@ import java.util.concurrent.Executors;
 public final class CleanerPanel extends LinearLayout {
     private final Activity host;
     private boolean released;
-    private static final String APP_VERSION = "v1.2.0";
+    private static final String APP_VERSION = "v" + BuildConfig.VERSION_NAME;
     private static final int TAB_OVERVIEW = 0;
     private static final int TAB_APPS = 1;
     private static final int TAB_FILES_START = 2;
@@ -89,6 +89,16 @@ public final class CleanerPanel extends LinearLayout {
     private boolean appsLoaded;
     private boolean scanningFiles;
     private boolean showSystemApps;
+    private static final int SORT_TOTAL = 0;
+    private static final int SORT_INSTALL = 1;
+    private static final int SORT_DATA = 2;
+    private static final int SORT_CACHE = 3;
+    private static final int SORT_NAME = 4;
+    private static final String[] APP_SORT_LABELS = {
+            "总占用（高→低）", "安装包（大→小）", "应用数据（大→小）", "缓存（大→小）", "应用名称（A→Z）"
+    };
+    private static final String[] APP_SORT_SHORT = {"总占用", "安装包", "应用数据", "缓存", "名称"};
+    private int appSortMode = SORT_TOTAL;
     private ArrayList<AppStat> allApps = new ArrayList<>();
     private ScanResult scanResult;
     private int fileScanGeneration;
@@ -148,6 +158,7 @@ public final class CleanerPanel extends LinearLayout {
     private static final class AppsUi {
         GridView grid;
         AppsAdapter adapter;
+        TextView sortButton;
         ImageView insIcon;
         TextView insName;
         TextView insKind;
@@ -562,17 +573,21 @@ public final class CleanerPanel extends LinearLayout {
         column.addView(metricsTitle, margins(wrapWrap(), 0, 25, 0, 0));
 
         LinearLayout rowApps = UiKit.row(host);
-        View cardApps = metricCard("应用占用", appsValue(), appsDetail(), "应", UiKit.BLUE, UiKit.BLUE_BG);
+        View cardApps = metricCard("应用占用", appsValue(), appsDetail(), "应", UiKit.BLUE, UiKit.BLUE_BG,
+                new Runnable() { @Override public void run() { showTab(TAB_APPS); } });
         rowApps.addView(cardApps, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1), 0, 0, 8, 0));
-        View cardApk = metricCard("安装包文件", fileValue(StorageScanner.KIND_APK), fileDetail(StorageScanner.KIND_APK), "包", UiKit.ORANGE, UiKit.ORANGE_BG);
+        View cardApk = metricCard("安装包文件", fileValue(StorageScanner.KIND_APK), fileDetail(StorageScanner.KIND_APK), "包", UiKit.ORANGE, UiKit.ORANGE_BG,
+                new Runnable() { @Override public void run() { showTab(TAB_FILES_START); } });
         rowApps.addView(cardApk, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1), 8, 0, 0, 0));
         column.addView(rowApps, margins(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT), 0, 13, 0, 0));
 
         LinearLayout rowFiles = UiKit.row(host);
-        View cardVideo = metricCard("视频文件", fileValue(StorageScanner.KIND_VIDEO), fileDetail(StorageScanner.KIND_VIDEO), "影", UiKit.PURPLE, UiKit.PURPLE_BG);
+        View cardVideo = metricCard("视频文件", fileValue(StorageScanner.KIND_VIDEO), fileDetail(StorageScanner.KIND_VIDEO), "影", UiKit.PURPLE, UiKit.PURPLE_BG,
+                new Runnable() { @Override public void run() { showTab(TAB_FILES_START + 1); } });
         rowFiles.addView(cardVideo, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1), 0, 0, 8, 0));
-        View cardOther = metricCard("其他大文件", fileValue(StorageScanner.KIND_OTHER), fileDetail(StorageScanner.KIND_OTHER), "大", UiKit.RED, UiKit.RED_BG);
+        View cardOther = metricCard("其他大文件", fileValue(StorageScanner.KIND_OTHER), fileDetail(StorageScanner.KIND_OTHER), "大", UiKit.RED, UiKit.RED_BG,
+                new Runnable() { @Override public void run() { showTab(TAB_FILES_START + 2); } });
         rowFiles.addView(cardOther, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1), 8, 0, 0, 0));
         column.addView(rowFiles, margins(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT), 0, 12, 0, 0));
@@ -602,7 +617,7 @@ public final class CleanerPanel extends LinearLayout {
         }
 
         TextView note = UiKit.text(host,
-                "统计口径：应用来自系统 StorageStats（安装包 + 数据 + 缓存）；文件来自共享存储扫描，不含 Android/data 与 Android/obb。",
+                "统计口径：应用来自系统 StorageStats；文件来自共享存储扫描，不含 Android/data 与 Android/obb。条形图以系统已用空间为总量，未识别部分保留为灰色；各项数值以卡片和对应栏目为准。",
                 12.5f, UiKit.MUTED, false);
         note.setLineSpacing(0, 1.22f);
         column.addView(note, margins(matchWrap(), 2, 20, 2, 0));
@@ -663,16 +678,34 @@ public final class CleanerPanel extends LinearLayout {
         top.addView(right);
         card.addView(top);
 
-        ProgressBar bar = new ProgressBar(host, null, android.R.attr.progressBarStyleHorizontal);
-        bar.setMax(1000);
-        bar.setProgress(Math.max(0, Math.min(1000, percent * 10)));
-        bar.setProgressTintList(android.content.res.ColorStateList.valueOf(UiKit.ACCENT));
-        bar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.rgb(34, 67, 82)));
+        final int remainderColor = Color.rgb(75, 101, 125);
+        final int[] segmentColors = {UiKit.BLUE, UiKit.ORANGE, UiKit.PURPLE, UiKit.RED, remainderColor};
+        final long[] raw = {
+                appsLoaded ? sumApps(allApps) : 0,
+                scannedBytes(StorageScanner.KIND_APK),
+                scannedBytes(StorageScanner.KIND_VIDEO),
+                scannedBytes(StorageScanner.KIND_OTHER)
+        };
+        long known = 0;
+        for (long part : raw) known = saturatedAdd(known, part);
+        double scale = known > used && known > 0 ? (double) used / known : 1d;
+        long[] plotted = new long[5];
+        long coloredTotal = 0;
+        for (int i = 0; i < raw.length; i++) {
+            plotted[i] = scale == 1d ? raw[i] : (long) Math.floor(raw[i] * scale);
+            coloredTotal = saturatedAdd(coloredTotal, plotted[i]);
+            if (coloredTotal >= used) { coloredTotal = used; }
+        }
+        plotted[4] = Math.max(0, used - coloredTotal);
+        StorageOverviewBar bar = new StorageOverviewBar(host);
+        bar.setData(total, used, plotted, segmentColors);
+        bar.setContentDescription(overviewDescription(used, plotted));
         card.addView(bar, margins(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, UiKit.dp(host, 14)), 0, 17, 0, 0));
+                LinearLayout.LayoutParams.MATCH_PARENT, UiKit.dp(host, 26)), 0, 18, 0, 0));
+        card.addView(buildStorageLegend(plotted, used, segmentColors), margins(matchWrap(), 0, 14, 0, 0));
 
         LinearLayout footer = UiKit.row(host);
-        footer.addView(UiKit.text(host, "本机存储健康一览", 12.5f, UiKit.SECONDARY, false),
+        footer.addView(UiKit.text(host, "按已用空间占比绘制 · 灰色为未细分", 12.5f, UiKit.SECONDARY, false),
                 new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         TextView formula = UiKit.text(host, "已用 = 总容量 − 当前可用", 12.5f, UiKit.MUTED, false);
         formula.setGravity(Gravity.END);
@@ -712,11 +745,56 @@ public final class CleanerPanel extends LinearLayout {
         return count + " 个文件 · 均为 ≥50 MiB";
     }
 
-    private View metricCard(String label, String value, String detail, String glyph, int accent, int glyphBg) {
+    private long scannedBytes(int kind) {
+        if (!allFilesGranted || scanResult == null || scanningFiles) return 0;
+        return Math.max(0, scanResult.totalBytes(kind));
+    }
+
+    private long saturatedAdd(long a, long b) {
+        if (b > 0 && a > Long.MAX_VALUE - b) return Long.MAX_VALUE;
+        return a + Math.max(0, b);
+    }
+
+    private String overviewShare(long part, long used) {
+        if (part <= 0 || used <= 0) return "0%";
+        double share = part * 100d / used;
+        return share < 0.1d && part > 0 ? "<0.1%" : String.format(Locale.CHINA, "%.1f%%", share);
+    }
+
+    private String overviewDescription(long used, long[] parts) {
+        String[] names = {"应用占用", "安装包", "视频", "其他大文件", "未细分"};
+        StringBuilder msg = new StringBuilder("已用空间构成：");
+        for (int i = 0; i < names.length; i++) {
+            if (i > 0) msg.append("；");
+            msg.append(names[i]).append(" ").append(overviewShare(parts[i], used));
+        }
+        return msg.append("。点按下方占用卡片进入对应栏目。").toString();
+    }
+
+    private View buildStorageLegend(long[] parts, long used, int[] colors) {
+        String[] labels = {"应用", "安装包", "视频", "其他", "未细分"};
+        LinearLayout legend = UiKit.row(host);
+        for (int i = 0; i < labels.length; i++) {
+            LinearLayout item = UiKit.row(host);
+            View dot = new View(host);
+            dot.setBackground(UiKit.rounded(colors[i], 5, host));
+            item.addView(dot, new LinearLayout.LayoutParams(UiKit.dp(host, 9), UiKit.dp(host, 9)));
+            TextView name = UiKit.medium(host, labels[i], compactChrome ? 12f : 13f, i == 4 ? UiKit.SECONDARY : UiKit.TEXT);
+            item.addView(name, margins(wrapWrap(), 6, 0, 0, 0));
+            TextView share = UiKit.medium(host, overviewShare(parts[i], used), compactChrome ? 12f : 13f, i == 4 ? UiKit.SECONDARY : colors[i]);
+            item.addView(share, margins(wrapWrap(), 5, 0, 0, 0));
+            legend.addView(item, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        }
+        return legend;
+    }
+
+    private View metricCard(String label, String value, String detail, String glyph, int accent, int glyphBg, final Runnable action) {
         LinearLayout card = new LinearLayout(host);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setMinimumHeight(UiKit.dp(host, 130));
-        card.setBackground(UiKit.outlined(UiKit.CARD, UiKit.STROKE, 20, 1, host));
+        card.setBackground(UiKit.rippleOutlined(UiKit.CARD, UiKit.STROKE, 20, host));
+        card.setClickable(true);
+        card.setFocusable(true);
         card.setPadding(UiKit.dp(host, 19), UiKit.dp(host, 17), UiKit.dp(host, 19), UiKit.dp(host, 17));
         LinearLayout top = UiKit.row(host);
         TextView badge = UiKit.medium(host, glyph, 16, accent);
@@ -724,12 +802,21 @@ public final class CleanerPanel extends LinearLayout {
         badge.setBackground(UiKit.rounded(glyphBg, 12, host));
         top.addView(badge, new LinearLayout.LayoutParams(UiKit.dp(host, 36), UiKit.dp(host, 36)));
         TextView title = UiKit.medium(host, label, 16.5f, UiKit.TEXT);
-        top.addView(title, margins(wrapWrap(), 12, 0, 0, 0));
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
+        titleLp.leftMargin = UiKit.dp(host, 12);
+        top.addView(title, titleLp);
+        TextView arrow = UiKit.medium(host, "查看 ›", 12.5f, accent);
+        arrow.setGravity(Gravity.END);
+        top.addView(arrow);
         card.addView(top);
         TextView valueView = UiKit.text(host, value, 29, accent, true);
         card.addView(valueView, margins(wrapWrap(), 0, 10, 0, 0));
         TextView detailView = UiKit.text(host, detail, 13, UiKit.SECONDARY, false);
         card.addView(detailView, margins(wrapWrap(), 0, 6, 0, 0));
+        card.setContentDescription(label + "，" + value + "。" + detail + "。点按进入对应栏目");
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { action.run(); }
+        });
         return card;
     }
 
@@ -901,8 +988,18 @@ public final class CleanerPanel extends LinearLayout {
         });
         filterRow.addView(toggle);
         TextView showing = UiKit.text(host, appsLoaded ? "显示 " + countVisibleApps() + " / " + allApps.size() + " 个" : "", compactChrome ? 12.5f : 13.5f, UiKit.MUTED, false);
-        showing.setGravity(Gravity.END);
-        filterRow.addView(showing, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        showing.setGravity(Gravity.START);
+        filterRow.addView(showing, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 4, 0, 4, 0));
+        TextView sortButton = UiKit.outlineButton(host, "排序：" + APP_SORT_SHORT[appSortMode] + " ▾", UiKit.BLUE, UiKit.alpha(UiKit.BLUE, 150));
+        sortButton.setTextSize(compactChrome ? 12.5f : 13.5f);
+        sortButton.setMinHeight(UiKit.dp(host, 32));
+        sortButton.setMinWidth(0);
+        sortButton.setPadding(UiKit.dp(host, 10), UiKit.dp(host, 4), UiKit.dp(host, 10), UiKit.dp(host, 4));
+        sortButton.setContentDescription("选择应用排序方式，当前" + APP_SORT_LABELS[appSortMode]);
+        sortButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { chooseAppSort(); }
+        });
+        filterRow.addView(sortButton);
         left.addView(filterRow);
 
         GridView grid = new GridView(host);
@@ -920,6 +1017,7 @@ public final class CleanerPanel extends LinearLayout {
 
         appsUi = new AppsUi();
         appsUi.grid = grid;
+        appsUi.sortButton = sortButton;
         final AppsAdapter adapter = new AppsAdapter(allApps);
         appsUi.adapter = adapter;
         grid.setAdapter(adapter);
@@ -1083,6 +1181,32 @@ public final class CleanerPanel extends LinearLayout {
             for (AppStat stat : source) {
                 if (showSystemApps || stat.userApp) items.add(stat);
             }
+            sortItems();
+        }
+
+        void sortItems() {
+            final java.text.Collator collator = java.text.Collator.getInstance(Locale.CHINA);
+            Collections.sort(items, new Comparator<AppStat>() {
+                @Override public int compare(AppStat a, AppStat b) {
+                    int byName = collator.compare(a.label == null ? "" : a.label, b.label == null ? "" : b.label);
+                    if (appSortMode == SORT_NAME) {
+                        if (byName != 0) return byName;
+                        return a.packageName.compareToIgnoreCase(b.packageName);
+                    }
+                    long av = sortableValue(a);
+                    long bv = sortableValue(b);
+                    int byValue = Long.compare(bv, av);
+                    if (byValue != 0) return byValue;
+                    return byName != 0 ? byName : a.packageName.compareToIgnoreCase(b.packageName);
+                }
+            });
+        }
+
+        private long sortableValue(AppStat stat) {
+            if (appSortMode == SORT_INSTALL) return stat.appBytes;
+            if (appSortMode == SORT_DATA) return stat.dataBytes;
+            if (appSortMode == SORT_CACHE) return stat.cacheBytes;
+            return stat.totalBytes;
         }
 
         @Override public int getCount() { return items.size(); }
@@ -1211,6 +1335,32 @@ public final class CleanerPanel extends LinearLayout {
             focusedAppPackage = stat.packageName;
             break;
         }
+    }
+
+    private void chooseAppSort() {
+        AlertDialog dialog = new AlertDialog.Builder(host)
+                .setTitle("应用排序方式")
+                .setSingleChoiceItems(APP_SORT_LABELS, appSortMode, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        appSortMode = which;
+                        if (appsUi != null) {
+                            if (appsUi.adapter != null) {
+                                appsUi.adapter.sortItems();
+                                appsUi.adapter.notifyDataSetChanged();
+                            }
+                            if (appsUi.sortButton != null) {
+                                appsUi.sortButton.setText("排序：" + APP_SORT_SHORT[appSortMode] + " ▾");
+                                appsUi.sortButton.setContentDescription("选择应用排序方式，当前" + APP_SORT_LABELS[appSortMode]);
+                            }
+                        }
+                        ensureFocusedApp();
+                        updateAppsInspector();
+                        d.dismiss();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+        styleDialog(dialog, false);
     }
 
     private void updateAppsInspector() {
