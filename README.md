@@ -25,6 +25,8 @@
 - [发布手册](docs/PUBLISHING.md)：PICO VibeLab 平台工程要求、素材规范、送审流程、状态处理和版本清单。
 - [开发与维护指南](docs/DEVELOPMENT.md)：工程结构、扫描与删除逻辑、响应式布局、扩展入口、回归检查及各版本阶段回顾。
 - [v1.4.0 更新说明](docs/RELEASE-NOTES.md)：新增的总览分色、卡片跳转、五种排序、版本与图标更新。
+- [WorkBuddy 接手说明](docs/WORKBUDDY-HANDOFF.md)：v1.4.0 交接状态、验证边界、发布入口与后续优先级。
+- [AI 开发约束](AGENTS.md)：自动化接手和修改仓库前必须遵守的边界。
 
 ## 权限与删除说明
 
