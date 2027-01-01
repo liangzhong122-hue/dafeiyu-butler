@@ -10,6 +10,8 @@ final class AppStat {
     String packageName;
     String label;
     Drawable icon;
+    int uid;
+    long firstInstallTime;
     long appBytes;
     long dataBytes;
     long cacheBytes;

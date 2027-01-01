@@ -77,6 +77,11 @@ final class StorageScanner {
             try {
                 AppStat stat = new AppStat();
                 stat.packageName = ai.packageName;
+                stat.uid = ai.uid;
+                try {
+                    PackageInfo info = pm.getPackageInfo(ai.packageName, 0);
+                    stat.firstInstallTime = info.firstInstallTime;
+                } catch (Throwable ignored) {}
                 CharSequence label = ai.loadLabel(pm);
                 stat.label = label == null ? ai.packageName : label.toString().trim();
                 if (stat.label.isEmpty()) stat.label = ai.packageName;

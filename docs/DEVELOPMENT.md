@@ -19,9 +19,12 @@ app/src/main/
 │   ├── SpatialApplication.kt      Application()，启动 Spatial mainApp
 │   ├── Main.kt                   DefaultWindowContainer + AndroidView 宿主
 │   ├── SpatialMainActivity.kt    生命周期桥接与宿主尺寸变化
-│   ├── CleanerPanel.java          主要界面、导航、列表、详情、删除交互
+│   ├── CleanerPanel.java          主要界面、侧栏分组导航、列表、详情、删除交互、信息查看页
 │   ├── StorageOverviewBar.java    总览构成粗条：分色、比例与图例绘制
-│   ├── StorageScanner.java        应用统计与共享存储扫描
+│   ├── StorageDonutView.java      总览环形图：粗环、中心已用空间与分色扇区
+│   ├── UsageBarChartView.java     使用时长 / 估算耗电柱状图总览
+│   ├── StorageScanner.java        应用占用统计与共享存储扫描
+│   ├── UsageScanner.java          使用时长查询、系统功耗探测与估算回退
 │   ├── Models.java                AppStat / FileItem / ScanResult
 │   └── UiKit.java                 颜色、dp/sp、圆角背景、按钮等绘制工具
 └── res/
@@ -39,7 +42,7 @@ SpatialApplication.onCreate
         → AndroidView(factory = CleanerPanel)
           → Java 程序化 View 树
             → StorageScanner：汇总存储、应用、文件
-              → 5 个 ScrollView 页面 + 总览构成条 + 侧栏导航
+              → 7 个内容页面 + 总览构成条 + 侧栏“存储管理 / 信息查看”分组导航
 
 SpatialMainActivity
   → onResume(): panel.onHostResume()
@@ -55,7 +58,8 @@ SpatialMainActivity
 
 `StorageScanner.scanApps()` 通过 `PackageManager.getInstalledApplications()` 取得应用，再通过 `StorageStatsManager.queryStatsForPackage()` 读取系统统计的安装包、数据、缓存大小；必要时回退到 UID 查询或 sourceDir 长度。`AppStat.totalBytes` 为三项之和，`statsAvailable=false` 表示只有降级数据，界面不应把它显示成精确的三项统计。
 
-`userApp` 区分用户应用和系统应用；默认列表只展示用户应用，并可切换系统应用。应用占用支持总占用、安装包、应用数据、缓存四种数值降序以及应用名称升序；「名称」按忽略大小写的显示名升序比较。切换排序会重建排行行，但保留当前选中应用并同步右侧详情。应用缓存清理调用系统应用信息页，不调用其他应用的隐藏 API 直接删除数据。
+`AppStat` 同时记录 `uid` 与 `firstInstallTime`（来自 `PackageManager.getPackageInfo`，读取失败为 0）。
+`userApp` 区分用户应用和系统应用；默认列表只展示用户应用，并可切换系统应用。应用占用支持总占用、安装包、应用数据、缓存、应用名称与安装时间六种排序字段，并可在升序 / 降序之间切换：数值与安装时间默认降序，名称默认升序；安装时间缺失的应用始终排在末尾；名称按忽略大小写的显示名比较。切换排序会重建排行行，但保留当前选中应用并同步右侧详情。应用缓存清理调用系统应用信息页，不调用其他应用的隐藏 API 直接删除数据。
 
 ### 3.2 文件扫描
 
@@ -72,7 +76,18 @@ SpatialMainActivity
 
 `StorageOverviewBar` 将同一快照内的应用、安装包、视频、其他大文件与未细分部分画到加粗的圆角构成条上。可用去向之和超过系统已用时，按比例缩放到已用宽度，避免色段溢出；不足时以中性色「未细分」补齐，不用其他口径的数字填补差额。应用、安装包、视频卡片的颜色与图例、详情页占位条一致；色段只表达相对占比，点击目标由总览卡片提供。没有对应文件时该项占比为 0%，但仍然保留图例。
 
-### 3.3 删除路径
+总览可在“构成条 / 环形图”之间切换。环形图 `StorageDonutView` 使用同一份 `plotted` 快照、同一组颜色与同一缩放规则：深色底轨、粗环、中心显示“已用 X GiB”，右侧纵向图例显示各项占比；切换状态保存在 `CleanerPanel.overviewShowDonut`。修改总览口径时，必须同时核对构成条、环形图、图例、卡片和总览说明。
+
+### 3.3 使用时长与耗电
+
+`UsageScanner` 负责“信息查看”下“使用时长”“耗电统计”两页的数据，全程只读本机统计、不持久化：
+
+- 小时 / 日 / 月都按**日历区间**用 `UsageEvents` 计算：追踪 `ACTIVITY_RESUMED / PAUSED / STOPPED`，只累加落在窗口内的前台区间；小时、日与日下的 2 小时时段都从当日 0 点开始追踪，跨整点或跨窗口仍在前台的应用不会被漏算。日统计可再以 `slotHour`（0..22 偶数，-1 为全天）选择每 2 小时时段，`scanUsage(context, period, slotHour)` 将区间截到该时段，未来时段返回空结果并在标签注明“尚未开始”。
+- 不使用 `queryUsageStats(INTERVAL_DAILY / INTERVAL_MONTHLY)`：PICO 实测（B3110，Android 16）日聚合桶从开机时刻起算、月聚合桶从统计初始化时刻起算，并不对齐自然日 / 自然月，直接累加会让“今日 / 本月”混入前日或上月数据。月视图向前探测 45 天，若系统事件保留范围晚于月初（实测约保留近 10 天），在周期标签标注“M月d日起（系统只保留近期事件）”，不把部分数据伪装成整月。
+- 耗电：先调用 `SystemHealthManager.takeUidSnapshots(uids)` 读取 `UidHealthStats.MEASUREMENT_*_POWER_MAMS`（CPU / Wi-Fi / 移动网络 / 蓝牙）并换算为 mAh；这是**开机以来累计快照**，不能还原历史小时 / 日 / 月区间。该接口需要 `android.permission.BATTERY_STATS`（signature|privileged），普通第三方应用调用必抛 `SecurityException`（PICO 实测）；探测失败时 `systemPowerAvailable=false`，界面仅展示 `estimatedMah = 前台小时数 × 350 mAh` 的估算值，并在耗电统计页顶部用醒目的橙色提示卡、标题徽标“估算值 · 非实测”、图表“估算值”徽标以及每行“≈ / 估算 · 占 x%”多处明确标注，不冒充系统实测。
+- 页面：侧栏“信息查看”分组下直接并列 `TAB_USAGE`（使用时长）与 `TAB_BATTERY`（耗电统计）两个独立入口，由 `createInfoPage(mode)` 构建；页面内容整体放入一个 `ScrollView`（`buildUsageBody()` / `buildBatteryBody()` 返回的 `LinearLayout` 内不要再嵌 `ScrollView`）。两页共享 `usagePeriod`、`usageSnapshot` 与“显示系统应用”开关；两页均在摘要下方用 `UsageBarChartView` 展示前 8 个应用的柱状图总览（时长用前台时长、耗电用估算值，柱高与数值文案同源），耗电页单独按 `estimatedMah` 降序并显示估算提示与占比条。周期切换会重新查询当前周期；默认只展示用户应用，可勾选显示系统应用。所有查询在后台 executor 执行，并用 `usageGeneration` 丢弃过期结果。
+
+### 3.4 删除路径
 
 `CleanerPanel.performDelete()` 只处理当前勾选的 `FileItem`，先确认 `MANAGE_EXTERNAL_STORAGE` 权限，再逐项 `File.delete()`，根据实际结果更新释放大小、列表、统计和选中集合；视频删除后通知媒体库刷新，失败项单独汇总。不要改成「扫描后静默全删」。
 
@@ -88,13 +103,17 @@ SpatialMainActivity
 - 较窄或较矮时启用紧凑顶栏和较窄侧栏；最小窗口由 `Main.kt` 约束为 880 × 520 dp。
 - `SpatialMainActivity.onConfigurationChanged()` 和宿主 `onSizeChanged()` 都会触发重新配置。
 
-常用的五个入口在 `CleanerPanel` 顶部以 `TAB_OVERVIEW` 至 `TAB_OTHER` 表示，相关位置包括侧栏构建、标题／内容切换、导航选中态和页面切换。**新增或调整入口时不要只改一个 switch。**
+侧栏分为“存储管理”（`TAB_OVERVIEW`、`TAB_APPS` 与 `TAB_FILES_START` 起的三个文件页）和“信息查看”（`TAB_USAGE`、`TAB_BATTERY`）两个默认展开、可点击收起的分组；分组状态保存在 `storageGroupExpanded` / `infoGroupExpanded`，由 `applyNavGroupState()` 同步可见性、箭头与无障碍描述。`showTab()` 切到隐藏分组内的栏目时会自动展开该分组。相关位置包括 `buildSidebar()`、`buildNavGroupHeader()`、`buildNavRow()`、`createInfoPage()` 和页面切换。**新增或调整入口时不要只改一个 switch。**
+
+手眼操作尺寸约定（无手柄点按）：主要按钮最小高度 46–50 dp，列表行与侧栏导航行最小高度 44–50 dp，分组标题行至少 46–48 dp，周期／排序等切换按钮高度 44–48 dp，应用图标 46–52 dp、功能徽标 42–50 dp；勾选使用自绘 `UiKit.CheckView`（30 dp 方框放在 48–52 dp 触控区内，并实现 `Checkable`），不再使用过小的原生 `CheckBox`。新增可点按控件时不要低于这些尺寸。
 
 常见维护任务：
 
 - **改文案、颜色、间距**：`CleanerPanel`、`UiKit`、`StorageOverviewBar`、`res/values/*`。侧栏和总览版本号由 `BuildConfig.VERSION_NAME` 生成，不再手改 Java 中的版本字面量。
-- **改总览构成条**：`StorageOverviewBar` 只负责绘制；数值来自 `CleanerPanel` 的同一份快照。调整配色须同时检查概览卡片、图例和详情页的视觉对应关系，并保留不足已用时的灰色校验口径。
+- **改总览构成条 / 环形图**：`StorageOverviewBar` 与 `StorageDonutView` 只负责绘制；数值来自 `CleanerPanel` 的同一份快照，切换入口在 `buildHeroCard()` 底部。调整配色须同时检查概览卡片、图例和详情页的视觉对应关系，并保留不足已用时的灰色校验口径。
 - **改应用详情字段**：从 `AppStat` 与 `StorageScanner` 开始，再改 `CleanerPanel` 的应用详情 inspector／dialog。保持系统统计缺失时的降级显示。
+- **改排序**：`CleanerPanel` 中 `APP_SORT_LABELS`、`chooseAppSort()`、`toggleAppSortDirection()`、`AppsAdapter.sortItems()` 需同步；排序按钮与方向按钮在 `createAppsPage()` 的筛选行。
+- **改信息查看**：数据入口在 `UsageScanner.scanUsage()`；页面在 `createInfoPage()`，两页正文分别为 `buildUsageBody()` 与 `buildBatteryBody()`，周期与日时段选择在 `buildPeriodRow()` / `buildSlotGrid()`，柱状图在 `usageBarChartCard()` 与 `UsageBarChartView`；`SystemHealthManager` 的探测结果以 `UsageSnapshot.systemPowerAvailable` 与 `UsageEntry.systemPowerMah` 表达，不要把它写成周期实测值，估算提示卡与徽标不要删。
 - **改文件详情或删除交互**：看 `updateFileInspector()`、`buildFileInspector()`、`performDelete()`；分栏和 Dialog 两条显示路径都需一起改。
 - **加一种可清理文件**：先扩展模型和扫描器，再处理分类、图标色、页面、详情、选择集合、删除后刷新和 README；确认与 APK、视频的优先级。
 - **加扫描字段**：从 `StorageScanner` 的不可变结果开始，避免在 Adapter 的 `getView()` 内做磁盘、PackageManager 或大量 I/O。
@@ -130,9 +149,10 @@ adb shell am start -W -n com.picospace.cleaner/.SpatialMainActivity
 
 ## 6. 回归检查清单
 
-- 应用库图标、名称与窗口默认尺寸正常；默认窗口及最小窗口下侧栏五项都可点到。
-- 总览数据与系统设置趋势一致；构成条加粗、分色和图例正确，已知去向大于系统已用统计时不会溢出；应用、安装包、视频、其他大文件卡片分别跳到正确栏目。
-- 应用占用五种排序的按钮文案、降序／升序和前后行顺序正确；切换排序后选中项与右侧详情不丢失；再核对用户／系统切换、无统计降级、系统应用信息跳转。
+- 应用库图标、名称与窗口默认尺寸正常；默认窗口及最小窗口下侧栏“存储管理 / 信息查看”两个分组都能展开 / 收起、七个条目都可点到；主要按钮、勾选框、切换按钮在头显手眼操作下易于点中且不重叠。
+- 总览数据与系统设置趋势一致；构成条加粗、分色和图例正确，已知去向大于系统已用统计时不会溢出；切换至环形图后中心数值、分色扇区、图例与构成条一致；应用、安装包、视频、其他大文件卡片分别跳到正确栏目。
+- 应用占用排序字段（含安装时间）与升/降序按钮文案、前后行顺序正确；安装时间缺失项排在末尾；切换排序后选中项与右侧详情不丢失；再核对用户／系统切换、无统计降级、系统应用信息跳转。
+- 信息查看（使用时长 / 耗电统计两页）：侧栏两页切换与小时 / 日 / 月切换正确重新查询；“日”下 2 小时时段网格在“全天”与 12 个时段间切换后，摘要、柱状图、排行与详情一致更新，切换周期后时段回到“全天”，未来时段显示空状态；整页可滚动、图表不把列表挤没；无权限时显示授权引导；小时跨整点仍在前台的应用不漏算；日 / 月数值只包含当前自然日 / 自然月的事件（不能直接累加 PICO 非对齐聚合桶）；两页上方的柱状图总览与列表数值、排序一致且超过 8 个应用时注明其余项；耗电页顶部估算提示卡、标题徽标、图表“估算值”徽标与列表“估算”标注均可见，按估算耗电降序并显示占比条；系统功耗不可用或无权调用时不冒充实测；不产生磁盘写入或网络请求。
 - 侧栏、总览显示版本号来自构建配置；应用库图标与包内启动图标一致，发布素材没有混入废弃人物草稿。
 - 文件列表每类都能打开；选中、全选／取消、底部计数、详情和返回不串状态。
 - 拉宽窗口：右侧详情区域扩展、图标／字段不重叠；拉高窗口：列表可见行数增加；缩窄时切换 Dialog，不崩溃、不出现被裁切的必要按钮。
@@ -171,6 +191,10 @@ adb shell am start -W -n com.picospace.cleaner/.SpatialMainActivity
 ### 阶段 F：v1.4.0，总览跳转、应用排序与品牌整理
 
 总览增加分色粗条、图例和四张可点击卡片；应用排行支持五种排序并保留选中详情；侧栏和总览改为从 `BuildConfig.VERSION_NAME` 显示版本。应用图标沿用青绿色存储柱与金色星芒的原图，由矢量源生成位图并与启动资源同步。PICO VibeLab 素材统一更新为 v1.4.0，联系邮箱保持 `theseus55555@Foxmail.com`。真机验收覆盖卡片跳转、五排序及 TV 详情连续性；涉及安装的版本标识与最终发布 ID 的差异见发布记录。
+
+### 阶段 G：v1.5.0，侧栏分组、信息查看与环形图
+
+侧栏重排为“存储管理”和“信息查看”两个默认展开、可点击收起的分组；“信息查看”下使用时长与耗电统计并列成独立页面，均支持小时 / 日 / 月并在页面上方提供柱状图总览（前 8 个应用）。时长按日历区间从活动事件计算；`SystemHealthManager` 探测失败时回退为按前台时长估算，并在耗电页用醒目提示卡、徽标与逐行标注说明估算。应用排行支持字段切换与升 / 降序，并新增安装时间排序与详情展示；总览支持在海报风格环形图与构成条之间切换；侧栏、按钮、勾选框与图标整体放大以适合无手柄手眼操作。版本升至 `1.5.0` / `versionCode 10`。真机验证状态以发布记录与 `RELEASE-NOTES.md` 为准。
 
 ### 后续优先事项
 

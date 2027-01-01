@@ -29,8 +29,6 @@ import android.widget.AbsListView;
 import android.widget.AdapterView;
 import android.widget.BaseAdapter;
 import android.widget.Button;
-import android.widget.CheckBox;
-import android.widget.CompoundButton;
 import android.widget.FrameLayout;
 import android.widget.GridView;
 import android.widget.ImageView;
@@ -45,6 +43,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -61,7 +60,12 @@ public final class CleanerPanel extends LinearLayout {
     private static final int TAB_OVERVIEW = 0;
     private static final int TAB_APPS = 1;
     private static final int TAB_FILES_START = 2;
-    private static final int TAB_COUNT = 5;
+    private static final int TAB_USAGE = 5;
+    private static final int TAB_BATTERY = 6;
+    private static final int TAB_COUNT = 7;
+    private static final int MGMT_USAGE = 0;
+    private static final int MGMT_BATTERY = 1;
+    private static final int CHART_MAX_BARS = 8;
 
     private static final String[] FILE_TITLES = {"安装包文件", "视频文件", "其他大文件"};
     private static final String[] FILE_SUBTITLES = {
@@ -94,11 +98,31 @@ public final class CleanerPanel extends LinearLayout {
     private static final int SORT_DATA = 2;
     private static final int SORT_CACHE = 3;
     private static final int SORT_NAME = 4;
+    private static final int SORT_INSTALLED = 5;
     private static final String[] APP_SORT_LABELS = {
-            "总占用（高→低）", "安装包（大→小）", "应用数据（大→小）", "缓存（大→小）", "应用名称（A→Z）"
+            "总占用", "安装包", "应用数据", "缓存", "应用名称", "安装时间"
     };
-    private static final String[] APP_SORT_SHORT = {"总占用", "安装包", "应用数据", "缓存", "名称"};
     private int appSortMode = SORT_TOTAL;
+    private boolean appSortAscending = false;
+    private boolean overviewShowDonut = false;
+    private boolean storageGroupExpanded = true;
+    private boolean infoGroupExpanded = true;
+    private LinearLayout storageGroupBody;
+    private LinearLayout infoGroupBody;
+    private TextView storageGroupArrow;
+    private TextView infoGroupArrow;
+    private LinearLayout storageGroupHeader;
+    private LinearLayout infoGroupHeader;
+    private static final int USAGE_PERIOD_HOUR = UsageScanner.PERIOD_HOUR;
+    private static final int USAGE_PERIOD_DAY = UsageScanner.PERIOD_DAY;
+    private static final int USAGE_PERIOD_MONTH = UsageScanner.PERIOD_MONTH;
+    private int usagePeriod = USAGE_PERIOD_DAY;
+    /** 2-hour slot start hour (0..22, even) selected in day mode, or -1 for the whole day. */
+    private int usageSlotHour = -1;
+    private boolean usageLoading = false;
+    private boolean usageLoaded = false;
+    private int usageGeneration = 0;
+    private UsageScanner.UsageSnapshot usageSnapshot;
     private ArrayList<AppStat> allApps = new ArrayList<>();
     private ScanResult scanResult;
     private int fileScanGeneration;
@@ -159,10 +183,12 @@ public final class CleanerPanel extends LinearLayout {
         GridView grid;
         AppsAdapter adapter;
         TextView sortButton;
+        TextView directionButton;
         ImageView insIcon;
         TextView insName;
         TextView insKind;
         TextView insPackage;
+        TextView insInstalled;
         TextView insTotal;
         MetricViews insInstall;
         MetricViews insData;
@@ -246,7 +272,7 @@ public final class CleanerPanel extends LinearLayout {
         layoutHeightDp = Math.max(1, Math.round(heightPx / density));
         splitInspector = layoutWidthDp >= 980;
         compactChrome = layoutWidthDp < 1120 || layoutHeightDp < 700;
-        int sidebarDp = compactChrome ? 172 : 188;
+        int sidebarDp = compactChrome ? 182 : 196;
         int contentDp = Math.max(1, layoutWidthDp - sidebarDp - 1);
         int listDp = contentDp;
         if (splitInspector) {
@@ -279,7 +305,7 @@ public final class CleanerPanel extends LinearLayout {
         body.setOrientation(LinearLayout.HORIZONTAL);
         body.setBackgroundColor(UiKit.BG);
         body.addView(buildSidebar(), new LinearLayout.LayoutParams(
-                UiKit.dp(host, compactChrome ? 172 : 188), LinearLayout.LayoutParams.MATCH_PARENT));
+                UiKit.dp(host, compactChrome ? 182 : 196), LinearLayout.LayoutParams.MATCH_PARENT));
         View divider = new View(host);
         divider.setBackgroundColor(UiKit.STROKE);
         body.addView(divider, new LinearLayout.LayoutParams(UiKit.dp(host, 1), LinearLayout.LayoutParams.MATCH_PARENT));
@@ -330,11 +356,11 @@ public final class CleanerPanel extends LinearLayout {
         }
 
         refreshButton = UiKit.button(host, "重新扫描", UiKit.ACCENT, Color.rgb(4, 34, 31));
-        refreshButton.setTextSize(compactChrome ? 13 : 14);
-        refreshButton.setMinWidth(UiKit.dp(host, compactChrome ? 102 : 112));
-        refreshButton.setMinHeight(UiKit.dp(host, compactChrome ? 34 : 38));
-        refreshButton.setPadding(UiKit.dp(host, compactChrome ? 12 : 16), UiKit.dp(host, 5),
-                UiKit.dp(host, compactChrome ? 12 : 16), UiKit.dp(host, 5));
+        refreshButton.setTextSize(compactChrome ? 14.5f : 15.5f);
+        refreshButton.setMinWidth(UiKit.dp(host, compactChrome ? 116 : 128));
+        refreshButton.setMinHeight(UiKit.dp(host, 46));
+        refreshButton.setPadding(UiKit.dp(host, compactChrome ? 15 : 18), UiKit.dp(host, 8),
+                UiKit.dp(host, compactChrome ? 15 : 18), UiKit.dp(host, 8));
         refreshButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View view) { onRefreshClicked(); }
         });
@@ -359,7 +385,7 @@ public final class CleanerPanel extends LinearLayout {
         TextView eyebrow = UiKit.medium(host, "SPACE EXPLORER", 10.5f, UiKit.ACCENT);
         eyebrow.setLetterSpacing(0.11f);
         side.addView(eyebrow);
-        TextView name = UiKit.text(host, "存储管理", compactChrome ? 20 : 21, UiKit.TEXT, true);
+        TextView name = UiKit.text(host, "空间清理", compactChrome ? 20 : 21, UiKit.TEXT, true);
         LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         nameLp.topMargin = UiKit.dp(host, 2);
@@ -370,62 +396,153 @@ public final class CleanerPanel extends LinearLayout {
         deviceLp.topMargin = UiKit.dp(host, 2);
         side.addView(device, deviceLp);
 
-        int[] accents = {UiKit.ACCENT, UiKit.BLUE, UiKit.ORANGE, UiKit.PURPLE, UiKit.RED};
-        String[] labels = {"存储总览", "应用占用", "安装包", "视频文件", "其他大文件"};
-        for (int i = 0; i < TAB_COUNT; i++) {
-            final int index = i;
-            final NavItem item = new NavItem();
-            item.accent = accents[i];
-            LinearLayout row = UiKit.row(host);
-            row.setPadding(UiKit.dp(host, 9), UiKit.dp(host, compactChrome ? 6 : 7), UiKit.dp(host, 8), UiKit.dp(host, compactChrome ? 6 : 7));
-            row.setClickable(true);
-            row.setFocusable(true);
-            View dot = new View(host);
-            dot.setBackground(UiKit.rounded(item.accent, 4, host));
-            LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(UiKit.dp(host, 4), UiKit.dp(host, 20));
-            dotLp.rightMargin = UiKit.dp(host, 10);
-            row.addView(dot, dotLp);
-            TextView label = UiKit.medium(host, labels[i], compactChrome ? 15 : 15.5f, UiKit.SECONDARY);
-            row.addView(label, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-            TextView badge = UiKit.medium(host, "", 11.5f, item.accent);
-            badge.setGravity(Gravity.CENTER);
-            row.addView(badge);
-            row.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View view) { showTab(index); }
-            });
-            item.row = row;
-            item.dot = dot;
-            item.label = label;
-            item.badge = badge;
-            navItems[i] = item;
-            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            rowLp.topMargin = UiKit.dp(host, i == 0 ? (compactChrome ? 8 : 10) : 3);
-            side.addView(row, rowLp);
+        int[] accents = {UiKit.ACCENT, UiKit.BLUE, UiKit.ORANGE, UiKit.PURPLE, UiKit.RED, UiKit.GOLD, UiKit.ORANGE};
+        String[] labels = {"存储总览", "应用占用", "安装包", "视频文件", "其他大文件", "使用时长", "耗电统计"};
+
+        // Group 1: storage management (default expanded).
+        storageGroupHeader = buildNavGroupHeader("存储管理", UiKit.ACCENT, false);
+        side.addView(storageGroupHeader, margins(matchWrap(), 0, compactChrome ? 9 : 12, 0, 0));
+        storageGroupBody = new LinearLayout(host);
+        storageGroupBody.setOrientation(LinearLayout.VERTICAL);
+        side.addView(storageGroupBody, matchWrap());
+        for (int i = TAB_OVERVIEW; i < TAB_USAGE; i++) {
+            storageGroupBody.addView(buildNavRow(i, labels[i], accents[i]), navRowParams(i == TAB_OVERVIEW, 0));
         }
+
+        // Group 2: information lookup (default expanded).
+        infoGroupHeader = buildNavGroupHeader("信息查看", UiKit.ORANGE, true);
+        side.addView(infoGroupHeader, margins(matchWrap(), 0, compactChrome ? 6 : 8, 0, 0));
+        infoGroupBody = new LinearLayout(host);
+        infoGroupBody.setOrientation(LinearLayout.VERTICAL);
+        side.addView(infoGroupBody, matchWrap());
+        for (int i = TAB_USAGE; i < TAB_COUNT; i++) {
+            infoGroupBody.addView(buildNavRow(i, labels[i], accents[i]), navRowParams(i == TAB_USAGE, 0));
+        }
+        applyNavGroupState();
 
         TextView version = UiKit.text(host, APP_VERSION + "  ·  PICO Spatial", 11, UiKit.MUTED, false);
         version.setGravity(Gravity.CENTER_HORIZONTAL);
         LinearLayout.LayoutParams versionLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        versionLp.topMargin = UiKit.dp(host, 8);
+        versionLp.topMargin = UiKit.dp(host, 10);
         side.addView(version, versionLp);
         return scroll;
+    }
+
+    private LinearLayout buildNavGroupHeader(final String title, int accent, final boolean infoGroup) {
+        final LinearLayout row = UiKit.row(host);
+        row.setMinimumHeight(UiKit.dp(host, compactChrome ? 46 : 48));
+        row.setPadding(UiKit.dp(host, 8), UiKit.dp(host, compactChrome ? 5 : 6), UiKit.dp(host, 8), UiKit.dp(host, compactChrome ? 5 : 6));
+        row.setBackground(UiKit.ripple(UiKit.alpha(accent, 18), 12, host));
+        row.setClickable(true);
+        row.setFocusable(true);
+        TextView arrow = UiKit.medium(host, "▾", compactChrome ? 15 : 16, accent);
+        arrow.setGravity(Gravity.CENTER);
+        row.addView(arrow, new LinearLayout.LayoutParams(UiKit.dp(host, 22), UiKit.dp(host, 24)));
+        TextView label = UiKit.medium(host, title, compactChrome ? 14 : 14.5f, UiKit.TEXT);
+        label.setLetterSpacing(0.04f);
+        row.addView(label, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 4, 0, 0, 0));
+        if (infoGroup) {
+            infoGroupArrow = arrow;
+        } else {
+            storageGroupArrow = arrow;
+        }
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                if (infoGroup) infoGroupExpanded = !infoGroupExpanded;
+                else storageGroupExpanded = !storageGroupExpanded;
+                applyNavGroupState();
+            }
+        });
+        return row;
+    }
+
+    private LinearLayout buildNavRow(final int index, String labelText, int accent) {
+        final NavItem item = new NavItem();
+        item.accent = accent;
+        LinearLayout row = UiKit.row(host);
+        row.setMinimumHeight(UiKit.dp(host, compactChrome ? 44 : 48));
+        row.setPadding(UiKit.dp(host, 10), UiKit.dp(host, compactChrome ? 5 : 6), UiKit.dp(host, 8), UiKit.dp(host, compactChrome ? 5 : 6));
+        row.setClickable(true);
+        row.setFocusable(true);
+        View dot = new View(host);
+        dot.setBackground(UiKit.rounded(item.accent, 4, host));
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(UiKit.dp(host, 5), UiKit.dp(host, 22));
+        dotLp.rightMargin = UiKit.dp(host, 10);
+        row.addView(dot, dotLp);
+        TextView label = UiKit.medium(host, labelText, compactChrome ? 15.5f : 16f, UiKit.SECONDARY);
+        row.addView(label, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        TextView badge = UiKit.medium(host, "", 13f, item.accent);
+        badge.setGravity(Gravity.CENTER);
+        row.addView(badge);
+        row.setContentDescription(labelText);
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { showTab(index); }
+        });
+        item.row = row;
+        item.dot = dot;
+        item.label = label;
+        item.badge = badge;
+        navItems[index] = item;
+        return row;
+    }
+
+    private LinearLayout.LayoutParams navRowParams(boolean first, int topDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = UiKit.dp(host, first ? 2 : (compactChrome ? 2 : 3));
+        return lp;
+    }
+
+    private void applyNavGroupState() {
+        if (storageGroupBody != null) {
+            storageGroupBody.setVisibility(storageGroupExpanded ? View.VISIBLE : View.GONE);
+        }
+        if (infoGroupBody != null) {
+            infoGroupBody.setVisibility(infoGroupExpanded ? View.VISIBLE : View.GONE);
+        }
+        if (storageGroupArrow != null) {
+            storageGroupArrow.setText(storageGroupExpanded ? "▾" : "▸");
+        }
+        if (infoGroupArrow != null) {
+            infoGroupArrow.setText(infoGroupExpanded ? "▾" : "▸");
+        }
+        if (storageGroupHeader != null) {
+            storageGroupHeader.setContentDescription("存储管理，" + (storageGroupExpanded ? "已展开，点击收起" : "已收起，点击展开"));
+        }
+        if (infoGroupHeader != null) {
+            infoGroupHeader.setContentDescription("信息查看，" + (infoGroupExpanded ? "已展开，点击收起" : "已收起，点击展开"));
+        }
     }
 
     private void showTab(int index) {
         if (index < 0 || index >= TAB_COUNT || content == null) return;
         if (index != TAB_APPS) appsUi = null;
+        if ((index == TAB_USAGE || index == TAB_BATTERY) && usageGranted
+                && usageSnapshot == null && !usageLoading) {
+            startUsageScan(usagePeriod, usageSlotHour);
+        }
+        if (index >= TAB_USAGE) {
+            if (!infoGroupExpanded) {
+                infoGroupExpanded = true;
+                applyNavGroupState();
+            }
+        } else if (!storageGroupExpanded) {
+            storageGroupExpanded = true;
+            applyNavGroupState();
+        }
         View page;
         if (index == TAB_OVERVIEW) page = createOverviewPage();
         else if (index == TAB_APPS) page = createAppsPage();
+        else if (index == TAB_USAGE) page = createInfoPage(MGMT_USAGE);
+        else if (index == TAB_BATTERY) page = createInfoPage(MGMT_BATTERY);
         else page = filePages[index - TAB_FILES_START].root;
         content.removeAllViews();
         content.addView(page, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         currentTab = index;
         updateNavStyles();
-        if (index >= TAB_FILES_START) updateFilePage(index - TAB_FILES_START + 1);
+        if (index >= TAB_FILES_START && index < TAB_USAGE) updateFilePage(index - TAB_FILES_START + 1);
     }
 
     private void updateNavStyles() {
@@ -477,7 +594,7 @@ public final class CleanerPanel extends LinearLayout {
     }
 
     private boolean isBusy() {
-        return appsLoading || scanningFiles;
+        return appsLoading || scanningFiles || usageLoading;
     }
 
     private void updateHeader() {
@@ -502,20 +619,20 @@ public final class CleanerPanel extends LinearLayout {
         LinearLayout card = UiKit.row(host);
         card.setBackground(UiKit.outlined(fill, UiKit.alpha(accent, 115), 19, 1, host));
         card.setPadding(UiKit.dp(host, 18), UiKit.dp(host, 16), UiKit.dp(host, 16), UiKit.dp(host, 16));
-        TextView mark = UiKit.medium(host, filesPermission ? "!" : "i", 19, accent);
+        TextView mark = UiKit.medium(host, filesPermission ? "!" : "i", 22, accent);
         mark.setGravity(Gravity.CENTER);
-        mark.setBackground(UiKit.rounded(UiKit.alpha(accent, 48), 22, host));
-        card.addView(mark, new LinearLayout.LayoutParams(UiKit.dp(host, 38), UiKit.dp(host, 38)));
+        mark.setBackground(UiKit.rounded(UiKit.alpha(accent, 48), 24, host));
+        card.addView(mark, new LinearLayout.LayoutParams(UiKit.dp(host, 44), UiKit.dp(host, 44)));
 
         LinearLayout words = new LinearLayout(host);
         words.setOrientation(LinearLayout.VERTICAL);
-        TextView title = UiKit.medium(host, filesPermission ? "开启文件访问，扫描安装包与视频" : "开启应用占用统计权限", 16, accent);
+        TextView title = UiKit.medium(host, filesPermission ? "开启文件访问，扫描安装包与视频" : "开启使用情况访问权限", 17, accent);
         words.addView(title);
         TextView description = UiKit.text(host,
                 filesPermission
                         ? "用于查看共享存储中的安装包、视频和大文件；删除前会再次确认。"
-                        : "用于读取每个应用的安装包、数据与缓存大小；实际缓存清理会打开系统应用信息页。",
-                13.5f, UiKit.TEXT, false);
+                        : "用于读取应用占用、使用时长与耗电信息；扫描与统计都在本机完成。",
+                14.5f, UiKit.TEXT, false);
         description.setAlpha(0.78f);
         LinearLayout.LayoutParams descLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -617,7 +734,7 @@ public final class CleanerPanel extends LinearLayout {
         }
 
         TextView note = UiKit.text(host,
-                "统计口径：应用来自系统 StorageStats；文件来自共享存储扫描，不含 Android/data 与 Android/obb。条形图以系统已用空间为总量，未识别部分保留为灰色；各项数值以卡片和对应栏目为准。",
+                "统计口径：应用来自系统 StorageStats；文件来自共享存储扫描，不含 Android/data 与 Android/obb。构成条/环形图以系统已用空间为总量，未识别部分保留为灰色；各项数值以卡片和对应栏目为准。",
                 12.5f, UiKit.MUTED, false);
         note.setLineSpacing(0, 1.22f);
         column.addView(note, margins(matchWrap(), 2, 20, 2, 0));
@@ -697,21 +814,85 @@ public final class CleanerPanel extends LinearLayout {
             if (coloredTotal >= used) { coloredTotal = used; }
         }
         plotted[4] = Math.max(0, used - coloredTotal);
-        StorageOverviewBar bar = new StorageOverviewBar(host);
-        bar.setData(total, used, plotted, segmentColors);
-        bar.setContentDescription(overviewDescription(used, plotted));
-        card.addView(bar, margins(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, UiKit.dp(host, 26)), 0, 18, 0, 0));
-        card.addView(buildStorageLegend(plotted, used, segmentColors), margins(matchWrap(), 0, 14, 0, 0));
+        if (overviewShowDonut) {
+            LinearLayout donutRow = UiKit.row(host);
+            StorageDonutView donut = new StorageDonutView(host);
+            donut.setData(used, plotted, segmentColors);
+            donut.setContentDescription(overviewDescription(used, plotted));
+            int donutSize = UiKit.dp(host, compactChrome ? 168 : 190);
+            donutRow.addView(donut, new LinearLayout.LayoutParams(donutSize, donutSize));
+            donutRow.addView(buildDonutLegend(plotted, used, segmentColors),
+                    margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 22, 0, 0, 0));
+            card.addView(donutRow, margins(matchWrap(), 0, 16, 0, 0));
+        } else {
+            StorageOverviewBar bar = new StorageOverviewBar(host);
+            bar.setData(total, used, plotted, segmentColors);
+            bar.setContentDescription(overviewDescription(used, plotted));
+            card.addView(bar, margins(new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, UiKit.dp(host, 26)), 0, 18, 0, 0));
+            card.addView(buildStorageLegend(plotted, used, segmentColors), margins(matchWrap(), 0, 14, 0, 0));
+        }
 
         LinearLayout footer = UiKit.row(host);
-        footer.addView(UiKit.text(host, "按已用空间占比绘制 · 灰色为未细分", 12.5f, UiKit.SECONDARY, false),
+        footer.addView(UiKit.text(host, "已用 = 总容量 − 当前可用 · 灰色为未细分", 13f, UiKit.MUTED, false),
                 new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        TextView formula = UiKit.text(host, "已用 = 总容量 − 当前可用", 12.5f, UiKit.MUTED, false);
-        formula.setGravity(Gravity.END);
-        footer.addView(formula);
-        card.addView(footer, margins(matchWrap(), 0, 9, 0, 0));
+        TextView barToggle = chartToggleButton("构成条", !overviewShowDonut);
+        barToggle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                if (overviewShowDonut) {
+                    overviewShowDonut = false;
+                    showTab(TAB_OVERVIEW);
+                }
+            }
+        });
+        footer.addView(barToggle);
+        TextView donutToggle = chartToggleButton("环形图", overviewShowDonut);
+        donutToggle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                if (!overviewShowDonut) {
+                    overviewShowDonut = true;
+                    showTab(TAB_OVERVIEW);
+                }
+            }
+        });
+        footer.addView(donutToggle, margins(wrapWrap(), 6, 0, 0, 0));
+        card.addView(footer, margins(matchWrap(), 0, 10, 0, 0));
         return card;
+    }
+
+    private TextView chartToggleButton(String text, boolean selected) {
+        TextView button = UiKit.outlineButton(host, text,
+                selected ? UiKit.ACCENT : UiKit.SECONDARY,
+                selected ? UiKit.alpha(UiKit.ACCENT, 190) : UiKit.STROKE);
+        if (selected) button.setBackground(UiKit.ripple(UiKit.alpha(UiKit.ACCENT, 36), 12, host));
+        button.setTextSize(14.5f);
+        button.setMinHeight(UiKit.dp(host, 44));
+        button.setMinWidth(UiKit.dp(host, 82));
+        button.setPadding(UiKit.dp(host, 14), UiKit.dp(host, 8), UiKit.dp(host, 14), UiKit.dp(host, 8));
+        button.setContentDescription(text + (selected ? "，当前显示" : "，点击切换"));
+        return button;
+    }
+
+    private View buildDonutLegend(long[] parts, long used, int[] colors) {
+        String[] labels = {"应用", "安装包", "视频", "其他大文件", "未细分"};
+        LinearLayout column = new LinearLayout(host);
+        column.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < labels.length; i++) {
+            LinearLayout row = UiKit.row(host);
+            View dot = new View(host);
+            dot.setBackground(UiKit.rounded(colors[i], 5, host));
+            row.addView(dot, new LinearLayout.LayoutParams(UiKit.dp(host, 13), UiKit.dp(host, 13)));
+            TextView name = UiKit.medium(host, labels[i], compactChrome ? 14f : 15f,
+                    i == 4 ? UiKit.SECONDARY : UiKit.TEXT);
+            row.addView(name, margins(wrapWrap(), 10, 0, 0, 0));
+            View spacer = new View(host);
+            row.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1));
+            TextView share = UiKit.medium(host, overviewShare(parts[i], used), compactChrome ? 14f : 15f,
+                    i == 4 ? UiKit.SECONDARY : colors[i]);
+            row.addView(share);
+            column.addView(row, margins(matchWrap(), 0, i == 0 ? 0 : (compactChrome ? 8 : 10), 0, 0));
+        }
+        return column;
     }
 
     private String appsValue() {
@@ -778,10 +959,10 @@ public final class CleanerPanel extends LinearLayout {
             LinearLayout item = UiKit.row(host);
             View dot = new View(host);
             dot.setBackground(UiKit.rounded(colors[i], 5, host));
-            item.addView(dot, new LinearLayout.LayoutParams(UiKit.dp(host, 9), UiKit.dp(host, 9)));
-            TextView name = UiKit.medium(host, labels[i], compactChrome ? 12f : 13f, i == 4 ? UiKit.SECONDARY : UiKit.TEXT);
-            item.addView(name, margins(wrapWrap(), 6, 0, 0, 0));
-            TextView share = UiKit.medium(host, overviewShare(parts[i], used), compactChrome ? 12f : 13f, i == 4 ? UiKit.SECONDARY : colors[i]);
+            item.addView(dot, new LinearLayout.LayoutParams(UiKit.dp(host, 12), UiKit.dp(host, 12)));
+            TextView name = UiKit.medium(host, labels[i], compactChrome ? 12.5f : 13.5f, i == 4 ? UiKit.SECONDARY : UiKit.TEXT);
+            item.addView(name, margins(wrapWrap(), 7, 0, 0, 0));
+            TextView share = UiKit.medium(host, overviewShare(parts[i], used), compactChrome ? 12.5f : 13.5f, i == 4 ? UiKit.SECONDARY : colors[i]);
             item.addView(share, margins(wrapWrap(), 5, 0, 0, 0));
             legend.addView(item, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         }
@@ -791,27 +972,27 @@ public final class CleanerPanel extends LinearLayout {
     private View metricCard(String label, String value, String detail, String glyph, int accent, int glyphBg, final Runnable action) {
         LinearLayout card = new LinearLayout(host);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setMinimumHeight(UiKit.dp(host, 130));
+        card.setMinimumHeight(UiKit.dp(host, 140));
         card.setBackground(UiKit.rippleOutlined(UiKit.CARD, UiKit.STROKE, 20, host));
         card.setClickable(true);
         card.setFocusable(true);
-        card.setPadding(UiKit.dp(host, 19), UiKit.dp(host, 17), UiKit.dp(host, 19), UiKit.dp(host, 17));
+        card.setPadding(UiKit.dp(host, 20), UiKit.dp(host, 18), UiKit.dp(host, 20), UiKit.dp(host, 18));
         LinearLayout top = UiKit.row(host);
-        TextView badge = UiKit.medium(host, glyph, 16, accent);
+        TextView badge = UiKit.medium(host, glyph, 19, accent);
         badge.setGravity(Gravity.CENTER);
-        badge.setBackground(UiKit.rounded(glyphBg, 12, host));
-        top.addView(badge, new LinearLayout.LayoutParams(UiKit.dp(host, 36), UiKit.dp(host, 36)));
-        TextView title = UiKit.medium(host, label, 16.5f, UiKit.TEXT);
+        badge.setBackground(UiKit.rounded(glyphBg, 13, host));
+        top.addView(badge, new LinearLayout.LayoutParams(UiKit.dp(host, 44), UiKit.dp(host, 44)));
+        TextView title = UiKit.medium(host, label, 17, UiKit.TEXT);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
-        titleLp.leftMargin = UiKit.dp(host, 12);
+        titleLp.leftMargin = UiKit.dp(host, 13);
         top.addView(title, titleLp);
-        TextView arrow = UiKit.medium(host, "查看 ›", 12.5f, accent);
+        TextView arrow = UiKit.medium(host, "查看 ›", 14.5f, accent);
         arrow.setGravity(Gravity.END);
         top.addView(arrow);
         card.addView(top);
-        TextView valueView = UiKit.text(host, value, 29, accent, true);
-        card.addView(valueView, margins(wrapWrap(), 0, 10, 0, 0));
-        TextView detailView = UiKit.text(host, detail, 13, UiKit.SECONDARY, false);
+        TextView valueView = UiKit.text(host, value, 30, accent, true);
+        card.addView(valueView, margins(wrapWrap(), 0, 11, 0, 0));
+        TextView detailView = UiKit.text(host, detail, 13.5f, UiKit.SECONDARY, false);
         card.addView(detailView, margins(wrapWrap(), 0, 6, 0, 0));
         card.setContentDescription(label + "，" + value + "。" + detail + "。点按进入对应栏目");
         card.setOnClickListener(new View.OnClickListener() {
@@ -889,20 +1070,20 @@ public final class CleanerPanel extends LinearLayout {
     private View buildRankRow(final RankEntry entry) {
         LinearLayout card = UiKit.row(host);
         card.setBackground(UiKit.rippleOutlined(UiKit.CARD, UiKit.STROKE, 18, host));
-        card.setPadding(UiKit.dp(host, 17), UiKit.dp(host, 14), UiKit.dp(host, 18), UiKit.dp(host, 14));
+        card.setPadding(UiKit.dp(host, 17), UiKit.dp(host, 16), UiKit.dp(host, 18), UiKit.dp(host, 16));
         card.setClickable(true);
         card.setFocusable(true);
-        TextView glyph = UiKit.medium(host, entry.glyph, 17, entry.accent);
+        TextView glyph = UiKit.medium(host, entry.glyph, 19, entry.accent);
         glyph.setGravity(Gravity.CENTER);
-        glyph.setBackground(UiKit.rounded(entry.background, 13, host));
-        card.addView(glyph, new LinearLayout.LayoutParams(UiKit.dp(host, 44), UiKit.dp(host, 44)));
+        glyph.setBackground(UiKit.rounded(entry.background, 14, host));
+        card.addView(glyph, new LinearLayout.LayoutParams(UiKit.dp(host, 50), UiKit.dp(host, 50)));
         LinearLayout texts = new LinearLayout(host);
         texts.setOrientation(LinearLayout.VERTICAL);
-        TextView name = UiKit.medium(host, entry.name, 16.5f, UiKit.TEXT);
+        TextView name = UiKit.medium(host, entry.name, 17.5f, UiKit.TEXT);
         name.setMaxLines(1);
         name.setEllipsize(TextUtils.TruncateAt.END);
         texts.addView(name);
-        TextView detail = UiKit.text(host, entry.detail, 13, UiKit.SECONDARY, false);
+        TextView detail = UiKit.text(host, entry.detail, 13.5f, UiKit.SECONDARY, false);
         detail.setMaxLines(1);
         detail.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams detailLp = new LinearLayout.LayoutParams(
@@ -913,13 +1094,33 @@ public final class CleanerPanel extends LinearLayout {
         textsLp.leftMargin = UiKit.dp(host, 14);
         textsLp.rightMargin = UiKit.dp(host, 15);
         card.addView(texts, textsLp);
-        TextView size = UiKit.text(host, StorageScanner.formatBytes(entry.size), 20, entry.accent, true);
+        TextView size = UiKit.text(host, StorageScanner.formatBytes(entry.size), 21, entry.accent, true);
         size.setGravity(Gravity.END);
         card.addView(size);
         card.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View view) { entry.action.run(); }
         });
         return card;
+    }
+
+    private LinearLayout checkToggle(String label, boolean checked, int accent, final Runnable onToggle) {
+        final LinearLayout holder = UiKit.row(host);
+        holder.setMinimumHeight(UiKit.dp(host, 48));
+        holder.setClickable(true);
+        holder.setFocusable(true);
+        final UiKit.CheckView check = new UiKit.CheckView(host, accent, 30f);
+        check.setContentDescription(label);
+        check.setChecked(checked);
+        holder.addView(check, new LinearLayout.LayoutParams(UiKit.dp(host, 48), UiKit.dp(host, 48)));
+        TextView text = UiKit.medium(host, label, 15.5f, UiKit.SECONDARY);
+        holder.addView(text, margins(wrapWrap(), 2, 0, 0, 0));
+        holder.setContentDescription(label + (checked ? "，已开启" : "，未开启"));
+        View.OnClickListener listener = new View.OnClickListener() {
+            @Override public void onClick(View v) { onToggle.run(); }
+        };
+        holder.setOnClickListener(listener);
+        check.setOnClickListener(listener);
+        return holder;
     }
 
     private View createAppsPage() {
@@ -940,7 +1141,7 @@ public final class CleanerPanel extends LinearLayout {
             LinearLayout totalBox = UiKit.row(host);
             TextView total = UiKit.text(host, "合计 " + StorageScanner.formatBytes(sumApps(allApps)), compactChrome ? 17 : 19, UiKit.BLUE, true);
             totalBox.addView(total);
-            TextView caption = UiKit.medium(host, "· " + allApps.size() + " 个应用 · 系统统计", compactChrome ? 11.5f : 12.5f, UiKit.SECONDARY);
+            TextView caption = UiKit.medium(host, "· 显示 " + countVisibleApps() + " / " + allApps.size() + " 个应用", compactChrome ? 12 : 13, UiKit.SECONDARY);
             totalBox.addView(caption, margins(wrapWrap(), 8, 0, 0, 0));
             heading.addView(totalBox);
         }
@@ -970,36 +1171,35 @@ public final class CleanerPanel extends LinearLayout {
         left.setOrientation(LinearLayout.VERTICAL);
 
         LinearLayout filterRow = UiKit.row(host);
-        CheckBox toggle = UiKit.checkbox(host, "显示系统应用");
-        toggle.setText("显示系统应用");
-        toggle.setTextColor(UiKit.SECONDARY);
-        toggle.setTextSize(compactChrome ? 13.5f : 14.5f);
-        toggle.setChecked(showSystemApps);
-        toggle.setPadding(0, 0, 0, 0);
-        toggle.setMinHeight(0);
-        toggle.setMinimumHeight(0);
-        toggle.setButtonTintList(android.content.res.ColorStateList.valueOf(UiKit.BLUE));
-        toggle.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            @Override public void onCheckedChanged(CompoundButton button, boolean checked) {
-                if (showSystemApps == checked) return;
-                showSystemApps = checked;
+        LinearLayout toggle = checkToggle("显示系统应用", showSystemApps, UiKit.BLUE, new Runnable() {
+            @Override public void run() {
+                showSystemApps = !showSystemApps;
                 showTab(TAB_APPS);
             }
         });
-        filterRow.addView(toggle);
-        TextView showing = UiKit.text(host, appsLoaded ? "显示 " + countVisibleApps() + " / " + allApps.size() + " 个" : "", compactChrome ? 12.5f : 13.5f, UiKit.MUTED, false);
-        showing.setGravity(Gravity.START);
-        filterRow.addView(showing, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 4, 0, 4, 0));
-        TextView sortButton = UiKit.outlineButton(host, "排序：" + APP_SORT_SHORT[appSortMode] + " ▾", UiKit.BLUE, UiKit.alpha(UiKit.BLUE, 150));
-        sortButton.setTextSize(compactChrome ? 12.5f : 13.5f);
-        sortButton.setMinHeight(UiKit.dp(host, 32));
+        filterRow.addView(toggle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        TextView sortButton = UiKit.outlineButton(host, "排序：" + APP_SORT_LABELS[appSortMode] + " ▾", UiKit.BLUE, UiKit.alpha(UiKit.BLUE, 150));
+        sortButton.setTextSize(compactChrome ? 14f : 15f);
+        sortButton.setMinHeight(UiKit.dp(host, 46));
         sortButton.setMinWidth(0);
-        sortButton.setPadding(UiKit.dp(host, 10), UiKit.dp(host, 4), UiKit.dp(host, 10), UiKit.dp(host, 4));
-        sortButton.setContentDescription("选择应用排序方式，当前" + APP_SORT_LABELS[appSortMode]);
+        sortButton.setPadding(UiKit.dp(host, 14), UiKit.dp(host, 8), UiKit.dp(host, 14), UiKit.dp(host, 8));
+        sortButton.setContentDescription("选择应用排序字段，当前" + APP_SORT_LABELS[appSortMode]);
         sortButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View view) { chooseAppSort(); }
         });
         filterRow.addView(sortButton);
+        TextView directionButton = UiKit.outlineButton(host,
+                appSortAscending ? "升序 ↑" : "降序 ↓",
+                UiKit.BLUE, UiKit.alpha(UiKit.BLUE, 150));
+        directionButton.setTextSize(compactChrome ? 14f : 15f);
+        directionButton.setMinHeight(UiKit.dp(host, 46));
+        directionButton.setMinWidth(0);
+        directionButton.setPadding(UiKit.dp(host, 14), UiKit.dp(host, 8), UiKit.dp(host, 14), UiKit.dp(host, 8));
+        directionButton.setContentDescription(appSortAscending ? "当前升序，点击切换为降序" : "当前降序，点击切换为升序");
+        directionButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { toggleAppSortDirection(); }
+        });
+        filterRow.addView(directionButton, margins(wrapWrap(), 8, 0, 0, 0));
         left.addView(filterRow);
 
         GridView grid = new GridView(host);
@@ -1018,6 +1218,7 @@ public final class CleanerPanel extends LinearLayout {
         appsUi = new AppsUi();
         appsUi.grid = grid;
         appsUi.sortButton = sortButton;
+        appsUi.directionButton = directionButton;
         final AppsAdapter adapter = new AppsAdapter(allApps);
         appsUi.adapter = adapter;
         grid.setAdapter(adapter);
@@ -1072,9 +1273,9 @@ public final class CleanerPanel extends LinearLayout {
         identity.setGravity(Gravity.CENTER_VERTICAL);
         ImageView icon = new ImageView(host);
         icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        icon.setPadding(UiKit.dp(host, 7), UiKit.dp(host, 7), UiKit.dp(host, 7), UiKit.dp(host, 7));
-        icon.setBackground(UiKit.rounded(UiKit.BLUE_BG, 14, host));
-        identity.addView(icon, new LinearLayout.LayoutParams(UiKit.dp(host, 50), UiKit.dp(host, 50)));
+        icon.setPadding(UiKit.dp(host, 8), UiKit.dp(host, 8), UiKit.dp(host, 8), UiKit.dp(host, 8));
+        icon.setBackground(UiKit.rounded(UiKit.BLUE_BG, 16, host));
+        identity.addView(icon, new LinearLayout.LayoutParams(UiKit.dp(host, 58), UiKit.dp(host, 58)));
         LinearLayout names = new LinearLayout(host);
         names.setOrientation(LinearLayout.VERTICAL);
         TextView name = UiKit.text(host, "", 20, UiKit.TEXT, true);
@@ -1092,6 +1293,8 @@ public final class CleanerPanel extends LinearLayout {
         TextView pkg = UiKit.text(host, "", 13.5f, UiKit.SECONDARY, false);
         pkg.setLineSpacing(0, 1.12f);
         col.addView(pkg, margins(matchWrap(), 0, 2, 0, 0));
+        TextView installed = UiKit.text(host, "", 12.5f, UiKit.SECONDARY, false);
+        col.addView(installed, margins(matchWrap(), 0, 6, 0, 0));
         col.addView(UiKit.text(host, "总占用", 11.5f, UiKit.MUTED, true), margins(wrapWrap(), 0, 9, 0, 0));
         TextView total = UiKit.text(host, "—", 31, UiKit.BLUE, true);
         col.addView(total, margins(wrapWrap(), 0, 0, 0, 0));
@@ -1104,8 +1307,8 @@ public final class CleanerPanel extends LinearLayout {
         notice.setLineSpacing(0, 1.15f);
         col.addView(notice, margins(matchWrap(), 0, 11, 0, 0));
         TextView action = UiKit.button(host, "打开系统应用信息  ›", UiKit.BLUE, Color.rgb(5, 24, 43));
-        action.setTextSize(15);
-        action.setMinHeight(UiKit.dp(host, 42));
+        action.setTextSize(16.5f);
+        action.setMinHeight(UiKit.dp(host, 50));
         action.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View view) {
                 AppStat app = findFocusedApp();
@@ -1118,6 +1321,7 @@ public final class CleanerPanel extends LinearLayout {
         appsUi.insName = name;
         appsUi.insKind = kind;
         appsUi.insPackage = pkg;
+        appsUi.insInstalled = installed;
         appsUi.insTotal = total;
         appsUi.insInstall = install;
         appsUi.insData = data;
@@ -1190,13 +1394,25 @@ public final class CleanerPanel extends LinearLayout {
                 @Override public int compare(AppStat a, AppStat b) {
                     int byName = collator.compare(a.label == null ? "" : a.label, b.label == null ? "" : b.label);
                     if (appSortMode == SORT_NAME) {
-                        if (byName != 0) return byName;
+                        if (byName != 0) return appSortAscending ? byName : -byName;
                         return a.packageName.compareToIgnoreCase(b.packageName);
                     }
-                    long av = sortableValue(a);
-                    long bv = sortableValue(b);
-                    int byValue = Long.compare(bv, av);
-                    if (byValue != 0) return byValue;
+                    int byValue;
+                    if (appSortMode == SORT_INSTALLED) {
+                        long av = a.firstInstallTime;
+                        long bv = b.firstInstallTime;
+                        if (av <= 0L && bv <= 0L) return compareTieBreak(byName, a, b);
+                        if (av <= 0L) return 1;
+                        if (bv <= 0L) return -1;
+                        byValue = Long.compare(av, bv);
+                    } else {
+                        byValue = Long.compare(sortableValue(a), sortableValue(b));
+                    }
+                    if (byValue != 0) return appSortAscending ? byValue : -byValue;
+                    return compareTieBreak(byName, a, b);
+                }
+
+                private int compareTieBreak(int byName, AppStat a, AppStat b) {
                     return byName != 0 ? byName : a.packageName.compareToIgnoreCase(b.packageName);
                 }
             });
@@ -1216,48 +1432,48 @@ public final class CleanerPanel extends LinearLayout {
         @Override public View getView(int position, View convertView, ViewGroup parent) {
             final Holder holder;
             LinearLayout outer;
-            int iconSize = UiKit.dp(host, compactChrome ? 36 : 40);
+            int iconSize = UiKit.dp(host, compactChrome ? 46 : 50);
             if (convertView == null) {
                 outer = new LinearLayout(host);
                 outer.setOrientation(LinearLayout.VERTICAL);
-                outer.setPadding(0, 0, 0, UiKit.dp(host, compactChrome ? 3 : 4));
+                outer.setPadding(0, 0, 0, UiKit.dp(host, compactChrome ? 5 : 7));
                 LinearLayout card = UiKit.row(host);
-                card.setPadding(UiKit.dp(host, listColumns > 1 ? 10 : 12), UiKit.dp(host, compactChrome ? 4 : 5),
-                        UiKit.dp(host, listColumns > 1 ? 10 : 12), UiKit.dp(host, compactChrome ? 4 : 5));
+                card.setPadding(UiKit.dp(host, listColumns > 1 ? 10 : 12), UiKit.dp(host, compactChrome ? 7 : 9),
+                        UiKit.dp(host, listColumns > 1 ? 10 : 12), UiKit.dp(host, compactChrome ? 7 : 9));
                 holder = new Holder();
                 holder.card = card;
                 holder.icon = new ImageView(host);
                 holder.icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                holder.icon.setPadding(UiKit.dp(host, 5), UiKit.dp(host, 5), UiKit.dp(host, 5), UiKit.dp(host, 5));
-                holder.icon.setBackground(UiKit.rounded(UiKit.BLUE_BG, 11, host));
+                holder.icon.setPadding(UiKit.dp(host, 6), UiKit.dp(host, 6), UiKit.dp(host, 6), UiKit.dp(host, 6));
+                holder.icon.setBackground(UiKit.rounded(UiKit.BLUE_BG, 13, host));
                 card.addView(holder.icon, new LinearLayout.LayoutParams(iconSize, iconSize));
 
                 LinearLayout middle = new LinearLayout(host);
                 middle.setOrientation(LinearLayout.VERTICAL);
-                holder.name = UiKit.medium(host, "", listColumns > 1 ? 15.5f : 17, UiKit.TEXT);
+                holder.name = UiKit.medium(host, "", listColumns > 1 ? 16.5f : 17.5f, UiKit.TEXT);
                 holder.name.setMaxLines(1);
                 holder.name.setEllipsize(TextUtils.TruncateAt.END);
                 middle.addView(holder.name);
-                holder.breakdown = UiKit.text(host, "", listColumns > 1 ? 12 : 13, UiKit.SECONDARY, false);
+                holder.breakdown = UiKit.text(host, "", listColumns > 1 ? 12.5f : 13.5f, UiKit.SECONDARY, false);
                 holder.breakdown.setMaxLines(1);
                 holder.breakdown.setSingleLine(true);
                 holder.breakdown.setEllipsize(TextUtils.TruncateAt.END);
-                middle.addView(holder.breakdown, margins(wrapWrap(), 0, 2, 0, 0));
+                middle.addView(holder.breakdown, margins(wrapWrap(), 0, 3, 0, 0));
                 LinearLayout.LayoutParams midLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
-                midLp.leftMargin = UiKit.dp(host, listColumns > 1 ? 9 : 11);
+                midLp.leftMargin = UiKit.dp(host, listColumns > 1 ? 9 : 12);
                 midLp.rightMargin = UiKit.dp(host, listColumns > 1 ? 7 : 10);
                 card.addView(middle, midLp);
 
                 LinearLayout right = new LinearLayout(host);
                 right.setOrientation(LinearLayout.VERTICAL);
                 right.setGravity(Gravity.END);
-                right.setMinimumWidth(UiKit.dp(host, listColumns > 1 ? 86 : 102));
-                holder.total = UiKit.text(host, "", listColumns > 1 ? 18.5f : 20, UiKit.BLUE, true);
+                right.setMinimumWidth(UiKit.dp(host, listColumns > 1 ? 92 : 108));
+                holder.total = UiKit.text(host, "", listColumns > 1 ? 19f : 21, UiKit.BLUE, true);
                 holder.total.setGravity(Gravity.END);
                 right.addView(holder.total);
-                holder.hint = UiKit.medium(host, "详情  ›", listColumns > 1 ? 11.5f : 12.5f, UiKit.SECONDARY);
+                holder.hint = UiKit.medium(host, "详情  ›", listColumns > 1 ? 12.5f : 14f, UiKit.SECONDARY);
                 holder.hint.setGravity(Gravity.END);
-                right.addView(holder.hint, margins(wrapWrap(), 0, 2, 0, 0));
+                right.addView(holder.hint, margins(wrapWrap(), 0, 3, 0, 0));
                 card.addView(right);
                 outer.addView(card, new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -1339,20 +1555,18 @@ public final class CleanerPanel extends LinearLayout {
 
     private void chooseAppSort() {
         AlertDialog dialog = new AlertDialog.Builder(host)
-                .setTitle("应用排序方式")
+                .setTitle("应用排序字段")
                 .setSingleChoiceItems(APP_SORT_LABELS, appSortMode, new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int which) {
-                        appSortMode = which;
-                        if (appsUi != null) {
-                            if (appsUi.adapter != null) {
-                                appsUi.adapter.sortItems();
-                                appsUi.adapter.notifyDataSetChanged();
-                            }
-                            if (appsUi.sortButton != null) {
-                                appsUi.sortButton.setText("排序：" + APP_SORT_SHORT[appSortMode] + " ▾");
-                                appsUi.sortButton.setContentDescription("选择应用排序方式，当前" + APP_SORT_LABELS[appSortMode]);
-                            }
+                        if (which != appSortMode) {
+                            appSortMode = which;
+                            appSortAscending = which == SORT_NAME;
                         }
+                        if (appsUi != null && appsUi.adapter != null) {
+                            appsUi.adapter.sortItems();
+                            appsUi.adapter.notifyDataSetChanged();
+                        }
+                        updateSortControls();
                         ensureFocusedApp();
                         updateAppsInspector();
                         d.dismiss();
@@ -1363,6 +1577,30 @@ public final class CleanerPanel extends LinearLayout {
         styleDialog(dialog, false);
     }
 
+    private void toggleAppSortDirection() {
+        appSortAscending = !appSortAscending;
+        if (appsUi != null && appsUi.adapter != null) {
+            appsUi.adapter.sortItems();
+            appsUi.adapter.notifyDataSetChanged();
+        }
+        updateSortControls();
+        ensureFocusedApp();
+        updateAppsInspector();
+    }
+
+    private void updateSortControls() {
+        if (appsUi == null) return;
+        if (appsUi.sortButton != null) {
+            appsUi.sortButton.setText("排序：" + APP_SORT_LABELS[appSortMode] + " ▾");
+            appsUi.sortButton.setContentDescription("选择应用排序字段，当前" + APP_SORT_LABELS[appSortMode]);
+        }
+        if (appsUi.directionButton != null) {
+            appsUi.directionButton.setText(appSortAscending ? "升序 ↑" : "降序 ↓");
+            appsUi.directionButton.setContentDescription(appSortAscending
+                    ? "当前升序，点击切换为降序" : "当前降序，点击切换为升序");
+        }
+    }
+
     private void updateAppsInspector() {
         if (appsUi == null || appsUi.insTotal == null) return;
         AppStat stat = findFocusedApp();
@@ -1371,6 +1609,7 @@ public final class CleanerPanel extends LinearLayout {
             appsUi.insName.setText("选择一个应用");
             appsUi.insKind.setText("应用详情");
             appsUi.insPackage.setText(splitInspector ? "点按左侧列表中的任意应用，在这里持续查看明细。" : "");
+            if (appsUi.insInstalled != null) appsUi.insInstalled.setText("");
             appsUi.insTotal.setText("—");
             bindInspectorMetric(appsUi.insInstall, 0, 0);
             bindInspectorMetric(appsUi.insData, 0, 0);
@@ -1385,6 +1624,10 @@ public final class CleanerPanel extends LinearLayout {
         appsUi.insName.setText(stat.label);
         appsUi.insKind.setText((stat.userApp ? "用户应用" : "系统应用") + "  ·  应用占用明细");
         appsUi.insPackage.setText(stat.packageName);
+        if (appsUi.insInstalled != null) {
+            appsUi.insInstalled.setText("安装时间  " + (stat.firstInstallTime > 0L
+                    ? StorageScanner.formatTime(stat.firstInstallTime) : "未知"));
+        }
         appsUi.insTotal.setText(StorageScanner.formatBytes(stat.totalBytes));
         bindInspectorMetric(appsUi.insInstall, stat.appBytes, stat.totalBytes);
         bindInspectorMetric(appsUi.insData, stat.dataBytes, stat.totalBytes);
@@ -1405,7 +1648,9 @@ public final class CleanerPanel extends LinearLayout {
 
     private void showAppDetail(final AppStat stat) {
         StringBuilder msg = new StringBuilder();
-        msg.append("包名  ").append(stat.packageName).append("\n\n");
+        msg.append("包名  ").append(stat.packageName).append("\n");
+        msg.append("安装时间  ").append(stat.firstInstallTime > 0L
+                ? StorageScanner.formatTime(stat.firstInstallTime) : "未知").append("\n\n");
         msg.append("安装包    ").append(StorageScanner.formatBytes(stat.appBytes)).append("\n");
         msg.append("应用数据  ").append(StorageScanner.formatBytes(stat.dataBytes)).append("\n");
         msg.append("缓存数据  ").append(StorageScanner.formatBytes(stat.cacheBytes)).append("\n");
@@ -1420,6 +1665,635 @@ public final class CleanerPanel extends LinearLayout {
                     @Override public void onClick(DialogInterface d, int which) { openAppDetails(stat.packageName); }
                 }).show();
         styleDialog(dialog, false);
+    }
+
+    private View createInfoPage(int mode) {
+        LinearLayout root = new LinearLayout(host);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(UiKit.BG);
+        root.setPadding(UiKit.dp(host, compactChrome ? 14 : 18), UiKit.dp(host, compactChrome ? 6 : 8),
+                UiKit.dp(host, compactChrome ? 14 : 18), UiKit.dp(host, 8));
+
+        boolean battery = mode == MGMT_BATTERY;
+        LinearLayout heading = UiKit.row(host);
+        LinearLayout headingWords = new LinearLayout(host);
+        headingWords.setOrientation(LinearLayout.VERTICAL);
+        headingWords.addView(UiKit.text(host, battery ? "耗电统计" : "使用时长", compactChrome ? 22 : 24, UiKit.TEXT, true));
+        headingWords.addView(UiKit.text(host,
+                        battery ? "按前台使用时长估算各应用耗电，支持按小时 / 日 / 月查看"
+                                : "查看各应用前台使用时长与占比，支持按小时 / 日 / 月查看",
+                        compactChrome ? 12.5f : 13.5f, UiKit.SECONDARY, false),
+                margins(wrapWrap(), 0, 3, 0, 0));
+        heading.addView(headingWords, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        if (battery) {
+            heading.addView(UiKit.badge(host, "估算值 · 非实测", UiKit.ORANGE, UiKit.ORANGE_BG));
+        }
+        root.addView(heading);
+
+        LinearLayout body = battery ? buildBatteryBody() : buildUsageBody();
+        ScrollView scroll = new ScrollView(host);
+        scroll.setFillViewport(true);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setClipToPadding(false);
+        scroll.addView(body, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+        root.addView(scroll, margins(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1), 0, 12, 0, 0));
+        return root;
+    }
+
+    private LinearLayout buildUsageBody() {
+        LinearLayout root = new LinearLayout(host);
+        root.setOrientation(LinearLayout.VERTICAL);
+
+        if (!usageGranted) {
+            root.addView(permissionBanner(false), margins(matchWrap(), 0, 14, 0, 0));
+            root.addView(stateCard("等待使用情况访问权限", "授权后会在本机读取应用的前台使用时长，不会联网或上传。"),
+                    margins(matchWrap(), 0, 14, 0, 0));
+            return root;
+        }
+
+        root.addView(buildPeriodRow(UiKit.GOLD), margins(matchWrap(), 0, 14, 0, 0));
+
+        if (usageLoading && usageSnapshot == null) {
+            root.addView(stateCard("正在统计使用情况…", "正在读取系统使用时长，仅在本机处理。"),
+                    margins(matchWrap(), 0, 14, 0, 0));
+            return root;
+        }
+        if (usageSnapshot == null || !usageSnapshot.available) {
+            root.addView(stateCard("暂时无法读取使用统计", "请确认已开启使用情况访问权限，然后点右上角重新扫描。"),
+                    margins(matchWrap(), 0, 14, 0, 0));
+            root.addView(UiKit.text(host, usageFootnote(), 12.5f, UiKit.MUTED, false), margins(matchWrap(), 2, 10, 2, 0));
+            return root;
+        }
+
+        ArrayList<UsageScanner.UsageEntry> visible = filterUsageEntries(usageSnapshot);
+        long totalMs = 0L;
+        for (UsageScanner.UsageEntry entry : visible) totalMs = saturatedAdd(totalMs, entry.foregroundMs);
+
+        root.addView(usageSummaryCard("前台使用总时长", UsageScanner.formatDuration(totalMs),
+                        visible.size() + " 个应用 · " + (usageSnapshot.rangeLabel == null ? "" : usageSnapshot.rangeLabel), UiKit.GOLD),
+                margins(matchWrap(), 0, 14, 0, 0));
+
+        HashMap<String, AppStat> appMap = new HashMap<>();
+        for (AppStat stat : allApps) appMap.put(stat.packageName, stat);
+        if (!visible.isEmpty()) {
+            root.addView(usageBarChartCard(visible, appMap, false), margins(matchWrap(), 0, 12, 0, 0));
+        }
+
+        LinearLayout filterRow = UiKit.row(host);
+        filterRow.addView(checkToggle("显示系统应用", showSystemApps, UiKit.GOLD, new Runnable() {
+            @Override public void run() {
+                showSystemApps = !showSystemApps;
+                showTab(currentTab);
+            }
+        }), new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        filterRow.addView(UiKit.text(host, "显示 " + visible.size() + " 个应用", 13f, UiKit.MUTED, false));
+        root.addView(filterRow, margins(matchWrap(), 0, 4, 0, 0));
+
+        if (visible.isEmpty()) {
+            boolean daySlot = usageSnapshot != null && usageSnapshot.slotHour >= 0;
+            root.addView(stateCard(daySlot ? "该时段暂无使用记录" : "该周期暂无使用记录",
+                            daySlot ? "所选 2 小时时段内没有前台活动；可切换其他时段或选择“全天”查看。"
+                                    : "系统按小时 / 日 / 月记录前台活动；切换周期或稍后刷新再查看。"),
+                    margins(matchWrap(), 0, 14, 0, 0));
+            root.addView(UiKit.text(host, usageFootnote(), 12.5f, UiKit.MUTED, false), margins(matchWrap(), 2, 10, 2, 12));
+            return root;
+        }
+
+        LinearLayout list = new LinearLayout(host);
+        list.setOrientation(LinearLayout.VERTICAL);
+        for (UsageScanner.UsageEntry entry : visible) {
+            AppStat stat = appMap.get(entry.packageName);
+            if (stat == null) continue;
+            list.addView(buildUsageRow(entry, stat, totalMs), margins(matchWrap(), 0, 0, 0, 9));
+        }
+        root.addView(list, margins(matchWrap(), 0, 8, 0, 0));
+        root.addView(UiKit.text(host, usageFootnote(), 12.5f, UiKit.MUTED, false), margins(matchWrap(), 2, 8, 2, 12));
+        return root;
+    }
+
+    private LinearLayout buildBatteryBody() {
+        LinearLayout root = new LinearLayout(host);
+        root.setOrientation(LinearLayout.VERTICAL);
+
+        if (!usageGranted) {
+            root.addView(estimateNoticeCard(), margins(matchWrap(), 0, 12, 0, 0));
+            root.addView(permissionBanner(false), margins(matchWrap(), 0, 12, 0, 0));
+            root.addView(stateCard("等待使用情况访问权限", "授权后会在本机读取应用使用时长并按前台时长估算耗电，不会联网或上传。"),
+                    margins(matchWrap(), 0, 12, 0, 0));
+            return root;
+        }
+
+        root.addView(estimateNoticeCard(), margins(matchWrap(), 0, 12, 0, 0));
+        root.addView(buildPeriodRow(UiKit.ORANGE), margins(matchWrap(), 0, 14, 0, 0));
+
+        if (usageLoading && usageSnapshot == null) {
+            root.addView(stateCard("正在统计耗电情况…", "正在读取本机使用时长并按前台时长折算估算，仅在本机处理。"),
+                    margins(matchWrap(), 0, 12, 0, 0));
+            return root;
+        }
+        if (usageSnapshot == null || !usageSnapshot.available) {
+            root.addView(stateCard("暂时无法读取耗电统计", "请确认已开启使用情况访问权限，然后点右上角重新扫描。"),
+                    margins(matchWrap(), 0, 12, 0, 0));
+            root.addView(UiKit.text(host, batteryFootnote(), 12.5f, UiKit.MUTED, false), margins(matchWrap(), 2, 10, 2, 0));
+            return root;
+        }
+
+        ArrayList<UsageScanner.UsageEntry> visible = filterUsageEntries(usageSnapshot);
+        Collections.sort(visible, new Comparator<UsageScanner.UsageEntry>() {
+            @Override public int compare(UsageScanner.UsageEntry a, UsageScanner.UsageEntry b) {
+                int byPower = Double.compare(b.estimatedMah, a.estimatedMah);
+                if (byPower != 0) return byPower;
+                return a.packageName.compareToIgnoreCase(b.packageName);
+            }
+        });
+        long totalMs = 0L;
+        double totalEstimated = 0d;
+        for (UsageScanner.UsageEntry entry : visible) {
+            totalMs = saturatedAdd(totalMs, entry.foregroundMs);
+            totalEstimated += entry.estimatedMah;
+        }
+
+        LinearLayout summary = UiKit.row(host);
+        summary.addView(usageSummaryCard("估算总耗电", "≈ " + UsageScanner.formatMah(totalEstimated),
+                        visible.size() + " 个应用 · 按前台时长折算", UiKit.ORANGE),
+                margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1), 0, 0, 8, 0));
+        summary.addView(usageSummaryCard("前台使用总时长", UsageScanner.formatDuration(totalMs),
+                        "折算基准 350 mAh / 小时", UiKit.GOLD),
+                margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1), 8, 0, 0, 0));
+        root.addView(summary, margins(matchWrap(), 0, 12, 0, 0));
+
+        HashMap<String, AppStat> appMap = new HashMap<>();
+        for (AppStat stat : allApps) appMap.put(stat.packageName, stat);
+        if (!visible.isEmpty()) {
+            root.addView(usageBarChartCard(visible, appMap, true), margins(matchWrap(), 0, 12, 0, 0));
+        }
+
+        LinearLayout filterRow = UiKit.row(host);
+        filterRow.addView(checkToggle("显示系统应用", showSystemApps, UiKit.ORANGE, new Runnable() {
+            @Override public void run() {
+                showSystemApps = !showSystemApps;
+                showTab(currentTab);
+            }
+        }), new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        filterRow.addView(UiKit.text(host, "显示 " + visible.size() + " 个应用", 13f, UiKit.MUTED, false));
+        root.addView(filterRow, margins(matchWrap(), 0, 4, 0, 0));
+
+        if (visible.isEmpty()) {
+            boolean daySlot = usageSnapshot != null && usageSnapshot.slotHour >= 0;
+            root.addView(stateCard(daySlot ? "该时段暂无耗电记录" : "该周期暂无耗电记录",
+                            daySlot ? "所选 2 小时时段内没有前台活动；可切换其他时段或选择“全天”查看。"
+                                    : "系统尚未记录该周期的前台活动；切换周期或稍后刷新再查看。"),
+                    margins(matchWrap(), 0, 12, 0, 0));
+            root.addView(UiKit.text(host, batteryFootnote(), 12.5f, UiKit.MUTED, false), margins(matchWrap(), 2, 10, 2, 12));
+            return root;
+        }
+
+        LinearLayout list = new LinearLayout(host);
+        list.setOrientation(LinearLayout.VERTICAL);
+        for (UsageScanner.UsageEntry entry : visible) {
+            AppStat stat = appMap.get(entry.packageName);
+            if (stat == null) continue;
+            list.addView(buildBatteryRow(entry, stat, totalEstimated), margins(matchWrap(), 0, 0, 0, 9));
+        }
+        root.addView(list, margins(matchWrap(), 0, 8, 0, 0));
+        root.addView(UiKit.text(host, batteryFootnote(), 12.5f, UiKit.MUTED, false), margins(matchWrap(), 2, 8, 2, 12));
+        return root;
+    }
+
+    private LinearLayout buildPeriodRow(int accent) {
+        LinearLayout container = new LinearLayout(host);
+        container.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout periodRow = UiKit.row(host);
+        periodRow.addView(UiKit.medium(host, "统计周期", 15, UiKit.TEXT));
+        int[] periods = {USAGE_PERIOD_HOUR, USAGE_PERIOD_DAY, USAGE_PERIOD_MONTH};
+        String[] periodLabels = {"小时", "日", "月"};
+        for (int i = 0; i < periods.length; i++) {
+            final int period = periods[i];
+            TextView periodButton = usagePeriodButton(periodLabels[i], usagePeriod == period, accent);
+            periodButton.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    if (usagePeriod == period && usageSlotHour == -1
+                            && usageSnapshot != null && usageSnapshot.period == period) return;
+                    startUsageScan(period, -1);
+                    refreshVisibleUi();
+                }
+            });
+            periodRow.addView(periodButton, margins(wrapWrap(), i == 0 ? 12 : 8, 0, 0, 0));
+        }
+        TextView rangeView = UiKit.text(host, currentRangeLabel(), compactChrome ? 12.5f : 13f, accent, false);
+        rangeView.setGravity(Gravity.END);
+        rangeView.setMaxLines(2);
+        periodRow.addView(rangeView, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 8, 0, 0, 0));
+        container.addView(periodRow, matchWrap());
+        if (usagePeriod == USAGE_PERIOD_DAY) {
+            container.addView(buildSlotGrid(accent), margins(matchWrap(), 0, 8, 0, 0));
+        }
+        return container;
+    }
+
+    /** In day mode, lets the user narrow the view to any 2-hour slot of today (or back to the whole day). */
+    private LinearLayout buildSlotGrid(int accent) {
+        LinearLayout grid = new LinearLayout(host);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        int[] hours = {-1, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22};
+        for (int row = 0; row < 2; row++) {
+            LinearLayout line = UiKit.row(host);
+            for (int col = 0; col < 7; col++) {
+                int idx = row * 7 + col;
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
+                lp.leftMargin = UiKit.dp(host, col == 0 ? 0 : 5);
+                lp.rightMargin = UiKit.dp(host, col == 6 ? 0 : 5);
+                if (idx >= hours.length) {
+                    // A plain View with WRAP_CONTENT expands to the available height; keep the
+                    // spacer at the same fixed height as the slot chips.
+                    View spacer = new View(host);
+                    line.addView(spacer, new LinearLayout.LayoutParams(0, UiKit.dp(host, 44), 1));
+                    continue;
+                }
+                final int hour = hours[idx];
+                String label = hour < 0 ? "全天" : slotLabel(hour);
+                TextView chip = usageSlotButton(label, hour, usageSlotHour == hour, accent);
+                chip.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View view) {
+                        if (usageSlotHour == hour && usageSnapshot != null
+                                && usageSnapshot.period == USAGE_PERIOD_DAY && usageSnapshot.slotHour == hour) return;
+                        startUsageScan(USAGE_PERIOD_DAY, hour);
+                        refreshVisibleUi();
+                    }
+                });
+                line.addView(chip, lp);
+            }
+            grid.addView(line, row == 0 ? matchWrap() : margins(matchWrap(), 0, 6, 0, 0));
+        }
+        return grid;
+    }
+
+    private TextView usageSlotButton(String text, int hour, boolean selected, int accent) {
+        TextView button = UiKit.outlineButton(host, text,
+                selected ? accent : UiKit.SECONDARY,
+                selected ? UiKit.alpha(accent, 190) : UiKit.STROKE);
+        if (selected) button.setBackground(UiKit.ripple(UiKit.alpha(accent, 40), 12, host));
+        button.setTextSize(13.5f);
+        button.setGravity(Gravity.CENTER);
+        button.setMaxLines(1);
+        button.setMinHeight(UiKit.dp(host, 44));
+        button.setMinWidth(0);
+        button.setPadding(UiKit.dp(host, 4), UiKit.dp(host, 6), UiKit.dp(host, 4), UiKit.dp(host, 6));
+        String desc = hour < 0 ? "全天" : slotDescription(hour);
+        button.setContentDescription(desc + (selected ? "，当前时段" : "，点击查看该时段"));
+        return button;
+    }
+
+    private static String slotLabel(int hour) {
+        return String.format(Locale.CHINA, "%02d–%02d", hour, hour + 2);
+    }
+
+    private String slotDescription(int hour) {
+        return String.format(Locale.CHINA, "%02d:00 至 %02d:00", hour, hour + 2);
+    }
+
+    private String currentRangeLabel() {
+        if (usageSnapshot != null && usageSnapshot.rangeLabel != null) return usageSnapshot.rangeLabel;
+        if (usagePeriod == USAGE_PERIOD_HOUR) return "本小时";
+        if (usagePeriod == USAGE_PERIOD_MONTH) return "本月";
+        if (usagePeriod == USAGE_PERIOD_DAY && usageSlotHour >= 0) {
+            String end = usageSlotHour == 22 ? "24:00" : String.format(Locale.CHINA, "%02d:00", usageSlotHour + 2);
+            return "今日 " + slotDescription(usageSlotHour).substring(0, 5) + "–" + end;
+        }
+        return "今日";
+    }
+
+    private View estimateNoticeCard() {
+        boolean system = usageSnapshot != null && usageSnapshot.systemPowerAvailable;
+        LinearLayout card = UiKit.row(host);
+        card.setBackground(UiKit.outlined(UiKit.ORANGE_BG, UiKit.alpha(UiKit.ORANGE, 225), 18, 1.5f, host));
+        card.setPadding(UiKit.dp(host, 16), UiKit.dp(host, 14), UiKit.dp(host, 16), UiKit.dp(host, 14));
+        TextView mark = UiKit.medium(host, "估", 22, UiKit.ORANGE);
+        mark.setGravity(Gravity.CENTER);
+        mark.setBackground(UiKit.rounded(UiKit.alpha(UiKit.ORANGE, 60), 26, host));
+        card.addView(mark, new LinearLayout.LayoutParams(UiKit.dp(host, 52), UiKit.dp(host, 52)));
+        LinearLayout words = new LinearLayout(host);
+        words.setOrientation(LinearLayout.VERTICAL);
+        TextView title = UiKit.medium(host, "耗电为估算值，不是系统实测", compactChrome ? 16.5f : 17.5f, UiKit.ORANGE);
+        words.addView(title);
+        String bodyText = system
+                ? "系统功耗接口只提供开机以来的累计值，无法按小时 / 日 / 月拆分；本页按「前台时长 × 350 mAh/小时」折算，仅供比较应用耗电的相对高低。"
+                : "系统未向本应用开放按应用的电池统计。本页按「前台时长 × 350 mAh/小时」折算，仅用于比较哪些应用更耗电，不代表真实消耗的电量。";
+        TextView body = UiKit.text(host, bodyText, compactChrome ? 13f : 13.5f, UiKit.TEXT, false);
+        body.setAlpha(0.88f);
+        body.setLineSpacing(0, 1.2f);
+        words.addView(body, margins(wrapWrap(), 0, 5, 0, 0));
+        card.addView(words, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 14, 0, 0, 0));
+        card.setContentDescription("提示：" + title.getText() + "。" + bodyText);
+        return card;
+    }
+
+    private String usageFootnote() {
+        return "使用时长来自系统 UsageStats，日 / 月按自然日与自然月从活动事件计算，“日”下可再选择全天或每 2 小时一段；小时按整点区间计算。系统只保留近期事件，超出范围会在周期旁注明起始日期。数据仅在本机读取，不保存、不上传。";
+    }
+
+    private String batteryFootnote() {
+        return "估算公式：前台使用时长 × 350 mAh/小时。系统未向本机第三方应用开放按应用的电池统计，结果仅用于比较应用耗电的相对高低。数据仅在本机读取，不保存、不上传。";
+    }
+
+    private ArrayList<UsageScanner.UsageEntry> filterUsageEntries(UsageScanner.UsageSnapshot snapshot) {
+        HashMap<String, AppStat> appMap = new HashMap<>();
+        for (AppStat stat : allApps) appMap.put(stat.packageName, stat);
+        ArrayList<UsageScanner.UsageEntry> visible = new ArrayList<>();
+        if (snapshot == null) return visible;
+        for (UsageScanner.UsageEntry entry : snapshot.entries) {
+            AppStat stat = appMap.get(entry.packageName);
+            if (stat == null) continue;
+            if (!showSystemApps && !stat.userApp) continue;
+            visible.add(entry);
+        }
+        return visible;
+    }
+
+    private TextView usagePeriodButton(String text, boolean selected, int accent) {
+        TextView button = UiKit.outlineButton(host, text,
+                selected ? accent : UiKit.SECONDARY,
+                selected ? UiKit.alpha(accent, 190) : UiKit.STROKE);
+        if (selected) button.setBackground(UiKit.ripple(UiKit.alpha(accent, 40), 12, host));
+        button.setTextSize(15f);
+        button.setMinHeight(UiKit.dp(host, 46));
+        button.setMinWidth(UiKit.dp(host, 74));
+        button.setPadding(UiKit.dp(host, 18), UiKit.dp(host, 8), UiKit.dp(host, 18), UiKit.dp(host, 8));
+        button.setContentDescription(text + (selected ? "，当前周期" : "，点击查看"));
+        return button;
+    }
+
+    private String usageShare(long value, long total) {
+        if (value <= 0L || total <= 0L) return "0%";
+        double share = value * 100d / total;
+        return share < 0.1d ? "<0.1%" : String.format(Locale.CHINA, "%.1f%%", share);
+    }
+
+    private View usageSummaryCard(String label, String value, String detail, int accent) {
+        LinearLayout card = new LinearLayout(host);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(UiKit.outlined(UiKit.CARD, UiKit.STROKE, 18, 1, host));
+        card.setPadding(UiKit.dp(host, 18), UiKit.dp(host, 13), UiKit.dp(host, 18), UiKit.dp(host, 13));
+        card.addView(UiKit.medium(host, label, 13.5f, UiKit.MUTED));
+        card.addView(UiKit.text(host, value, 27, accent, true), margins(wrapWrap(), 0, 5, 0, 0));
+        TextView detailView = UiKit.text(host, detail, 13f, UiKit.SECONDARY, false);
+        detailView.setMaxLines(2);
+        detailView.setEllipsize(TextUtils.TruncateAt.END);
+        card.addView(detailView, margins(wrapWrap(), 0, 5, 0, 0));
+        return card;
+    }
+
+    private View usageBarChartCard(ArrayList<UsageScanner.UsageEntry> visible,
+                                   HashMap<String, AppStat> appMap, boolean battery) {
+        int accent = battery ? UiKit.ORANGE : UiKit.GOLD;
+        int count = Math.min(CHART_MAX_BARS, visible.size());
+        String[] labels = new String[count];
+        double[] values = new double[count];
+        String[] valueLabels = new String[count];
+        StringBuilder desc = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            UsageScanner.UsageEntry entry = visible.get(i);
+            AppStat stat = appMap.get(entry.packageName);
+            String appLabel = stat != null ? stat.label : entry.packageName;
+            labels[i] = appLabel;
+            if (battery) {
+                values[i] = entry.estimatedMah;
+                valueLabels[i] = compactMah(entry.estimatedMah);
+                if (i > 0) desc.append("，");
+                desc.append(appLabel).append("估算 ").append(UsageScanner.formatMah(entry.estimatedMah));
+            } else {
+                values[i] = entry.foregroundMs;
+                valueLabels[i] = compactDuration(entry.foregroundMs);
+                if (i > 0) desc.append("，");
+                desc.append(appLabel).append(" ").append(UsageScanner.formatDuration(entry.foregroundMs));
+            }
+        }
+        LinearLayout card = new LinearLayout(host);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(UiKit.outlined(UiKit.CARD, UiKit.STROKE, 18, 1, host));
+        card.setPadding(UiKit.dp(host, 16), UiKit.dp(host, 13), UiKit.dp(host, 16), UiKit.dp(host, 12));
+
+        LinearLayout header = UiKit.row(host);
+        TextView title = UiKit.medium(host, (battery ? "估算耗电概览" : "使用时长概览") + " · 前 " + count + " 个应用",
+                compactChrome ? 15.5f : 16.5f, accent);
+        header.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        if (battery) header.addView(UiKit.badge(host, "估算值", UiKit.ORANGE, UiKit.ORANGE_BG));
+        card.addView(header);
+        String subtitleText = (battery ? "柱高为估算耗电（按前台时长折算）" : "柱高为前台使用时长")
+                + (visible.size() > count
+                ? " · 其余 " + (visible.size() - count) + " 个应用见下方列表"
+                : " · 按从高到低排列");
+        card.addView(UiKit.text(host, subtitleText, 12.5f, UiKit.MUTED, false), margins(wrapWrap(), 0, 4, 0, 0));
+
+        UsageBarChartView chart = new UsageBarChartView(host);
+        chart.setData(labels, values, valueLabels, accent);
+        chart.setContentDescription((battery ? "估算耗电柱状图：" : "使用时长柱状图：") + desc);
+        card.addView(chart, margins(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                UiKit.dp(host, compactChrome ? 168 : 190)), 0, 8, 0, 0));
+        return card;
+    }
+
+    private String compactDuration(long millis) {
+        if (millis <= 0L) return "0分";
+        long minutes = millis / 60000L;
+        if (minutes < 1L) return "<1分";
+        long hours = minutes / 60L;
+        long mins = minutes % 60L;
+        if (hours > 0L) return mins > 0L ? hours + "时" + mins + "分" : hours + "时";
+        return mins + "分";
+    }
+
+    private String compactMah(double mah) {
+        if (mah <= 0d) return "0";
+        if (mah >= 1000d) return String.format(Locale.CHINA, "%.1fAh", mah / 1000d);
+        if (mah < 10d) return String.format(Locale.CHINA, "%.1fmAh", mah);
+        return String.format(Locale.CHINA, "%.0fmAh", mah);
+    }
+
+    private View buildUsageRow(final UsageScanner.UsageEntry entry, final AppStat stat, long totalMs) {
+        LinearLayout card = UiKit.row(host);
+        card.setBackground(UiKit.rippleOutlined(UiKit.CARD, UiKit.STROKE, 16, host));
+        card.setPadding(UiKit.dp(host, 12), UiKit.dp(host, 10), UiKit.dp(host, 16), UiKit.dp(host, 10));
+        card.setClickable(true);
+        card.setFocusable(true);
+        int iconSize = UiKit.dp(host, compactChrome ? 48 : 52);
+        ImageView icon = new ImageView(host);
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        icon.setPadding(UiKit.dp(host, 6), UiKit.dp(host, 6), UiKit.dp(host, 6), UiKit.dp(host, 6));
+        icon.setBackground(UiKit.rounded(UiKit.GOLD_BG, 14, host));
+        if (stat.icon != null) icon.setImageDrawable(stat.icon);
+        card.addView(icon, new LinearLayout.LayoutParams(iconSize, iconSize));
+
+        LinearLayout middle = new LinearLayout(host);
+        middle.setOrientation(LinearLayout.VERTICAL);
+        TextView name = UiKit.medium(host, stat.label, compactChrome ? 16.5f : 17.5f, UiKit.TEXT);
+        name.setMaxLines(1);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        middle.addView(name);
+        String metaText = "最近使用 " + (entry.lastUsedTime > 0L
+                ? StorageScanner.formatTime(entry.lastUsedTime) : "未知");
+        TextView metaView = UiKit.text(host, metaText, compactChrome ? 12.5f : 13.5f, UiKit.SECONDARY, false);
+        metaView.setMaxLines(1);
+        metaView.setEllipsize(TextUtils.TruncateAt.END);
+        middle.addView(metaView, margins(wrapWrap(), 0, 4, 0, 0));
+        LinearLayout.LayoutParams midLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
+        midLp.leftMargin = UiKit.dp(host, 12);
+        midLp.rightMargin = UiKit.dp(host, 12);
+        card.addView(middle, midLp);
+
+        LinearLayout right = new LinearLayout(host);
+        right.setOrientation(LinearLayout.VERTICAL);
+        right.setGravity(Gravity.END);
+        TextView usageView = UiKit.text(host, UsageScanner.formatDuration(entry.foregroundMs), 19, UiKit.GOLD, true);
+        usageView.setGravity(Gravity.END);
+        right.addView(usageView);
+        TextView shareView = UiKit.text(host, "占 " + usageShare(entry.foregroundMs, totalMs),
+                compactChrome ? 12.5f : 13.5f, UiKit.SECONDARY, false);
+        shareView.setGravity(Gravity.END);
+        right.addView(shareView, margins(wrapWrap(), 0, 3, 0, 0));
+        card.addView(right);
+
+        card.setContentDescription(stat.label + "，前台使用 " + UsageScanner.formatDuration(entry.foregroundMs)
+                + "，占总时长 " + usageShare(entry.foregroundMs, totalMs));
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { showUsageDetail(entry, stat); }
+        });
+        return card;
+    }
+
+    private void showUsageDetail(final UsageScanner.UsageEntry entry, final AppStat stat) {
+        StringBuilder msg = new StringBuilder();
+        msg.append("包名  ").append(stat.packageName).append("\n");
+        if (usageSnapshot != null && usageSnapshot.rangeLabel != null) {
+            msg.append("统计周期  ").append(usageSnapshot.rangeLabel).append("\n");
+        }
+        msg.append("前台使用  ").append(UsageScanner.formatDuration(entry.foregroundMs)).append("\n");
+        if (entry.lastUsedTime > 0L) msg.append("最近使用  ").append(StorageScanner.formatTime(entry.lastUsedTime)).append("\n");
+        if (stat.firstInstallTime > 0L) msg.append("安装时间  ").append(StorageScanner.formatTime(stat.firstInstallTime)).append("\n");
+        msg.append("\n使用时长来自系统 UsageStats，仅在本机读取，不保存、不上传。");
+        AlertDialog dialog = new AlertDialog.Builder(host)
+                .setTitle(stat.label)
+                .setMessage(msg.toString())
+                .setNegativeButton("关闭", null)
+                .setPositiveButton("应用信息", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) { openAppDetails(stat.packageName); }
+                }).show();
+        styleDialog(dialog, false);
+    }
+
+    private View buildBatteryRow(final UsageScanner.UsageEntry entry, final AppStat stat, double totalEstimated) {
+        LinearLayout card = UiKit.row(host);
+        card.setBackground(UiKit.rippleOutlined(UiKit.CARD, UiKit.STROKE, 16, host));
+        card.setPadding(UiKit.dp(host, 12), UiKit.dp(host, 10), UiKit.dp(host, 16), UiKit.dp(host, 10));
+        card.setClickable(true);
+        card.setFocusable(true);
+        int iconSize = UiKit.dp(host, compactChrome ? 48 : 52);
+        ImageView icon = new ImageView(host);
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        icon.setPadding(UiKit.dp(host, 6), UiKit.dp(host, 6), UiKit.dp(host, 6), UiKit.dp(host, 6));
+        icon.setBackground(UiKit.rounded(UiKit.ORANGE_BG, 14, host));
+        if (stat.icon != null) icon.setImageDrawable(stat.icon);
+        card.addView(icon, new LinearLayout.LayoutParams(iconSize, iconSize));
+
+        LinearLayout middle = new LinearLayout(host);
+        middle.setOrientation(LinearLayout.VERTICAL);
+        TextView name = UiKit.medium(host, stat.label, compactChrome ? 16.5f : 17.5f, UiKit.TEXT);
+        name.setMaxLines(1);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        middle.addView(name);
+        String metaText = "前台 " + UsageScanner.formatDuration(entry.foregroundMs);
+        if (entry.lastUsedTime > 0L) metaText += " · 最近 " + StorageScanner.formatTime(entry.lastUsedTime);
+        TextView metaView = UiKit.text(host, metaText, compactChrome ? 12.5f : 13.5f, UiKit.SECONDARY, false);
+        metaView.setMaxLines(1);
+        metaView.setEllipsize(TextUtils.TruncateAt.END);
+        middle.addView(metaView, margins(wrapWrap(), 0, 4, 0, 0));
+        ProgressBar shareBar = new ProgressBar(host, null, android.R.attr.progressBarStyleHorizontal);
+        shareBar.setMax(1000);
+        double estimatedShare = totalEstimated > 0d ? entry.estimatedMah / totalEstimated : 0d;
+        shareBar.setProgress((int) Math.round(Math.max(0d, Math.min(1d, estimatedShare)) * 1000d));
+        shareBar.setProgressTintList(android.content.res.ColorStateList.valueOf(UiKit.ORANGE));
+        shareBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(UiKit.alpha(UiKit.ORANGE, 46)));
+        shareBar.setMinimumHeight(0);
+        middle.addView(shareBar, margins(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, UiKit.dp(host, 7)), 0, 8, 0, 0));
+        LinearLayout.LayoutParams midLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
+        midLp.leftMargin = UiKit.dp(host, 12);
+        midLp.rightMargin = UiKit.dp(host, 12);
+        card.addView(middle, midLp);
+
+        LinearLayout right = new LinearLayout(host);
+        right.setOrientation(LinearLayout.VERTICAL);
+        right.setGravity(Gravity.END);
+        TextView powerView = UiKit.text(host, "≈ " + UsageScanner.formatMah(entry.estimatedMah), 19, UiKit.ORANGE, true);
+        powerView.setGravity(Gravity.END);
+        right.addView(powerView);
+        String shareText = "估算 · 占 " + String.format(Locale.CHINA, "%.1f%%", Math.max(0d, Math.min(100d, estimatedShare * 100d)));
+        TextView shareView = UiKit.text(host, shareText, compactChrome ? 12.5f : 13.5f, UiKit.SECONDARY, false);
+        shareView.setGravity(Gravity.END);
+        right.addView(shareView, margins(wrapWrap(), 0, 3, 0, 0));
+        card.addView(right);
+
+        card.setContentDescription(stat.label + "，估算耗电 " + UsageScanner.formatMah(entry.estimatedMah)
+                + "，前台使用 " + UsageScanner.formatDuration(entry.foregroundMs) + "，占估算总量 " + shareText);
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { showBatteryDetail(entry, stat); }
+        });
+        return card;
+    }
+
+    private void showBatteryDetail(final UsageScanner.UsageEntry entry, final AppStat stat) {
+        StringBuilder msg = new StringBuilder();
+        msg.append("包名  ").append(stat.packageName).append("\n");
+        if (usageSnapshot != null && usageSnapshot.rangeLabel != null) {
+            msg.append("统计周期  ").append(usageSnapshot.rangeLabel).append("\n");
+        }
+        msg.append("估算耗电  ≈ ").append(UsageScanner.formatMah(entry.estimatedMah)).append("（按前台时长估算）\n");
+        msg.append("前台使用  ").append(UsageScanner.formatDuration(entry.foregroundMs)).append("\n");
+        msg.append("估算基准  350 mAh / 小时\n");
+        if (entry.systemPowerMah >= 0d) {
+            msg.append("系统功耗  ").append(UsageScanner.formatMah(entry.systemPowerMah)).append("（开机以来累计，仅供参考）\n");
+        }
+        if (entry.lastUsedTime > 0L) msg.append("最近使用  ").append(StorageScanner.formatTime(entry.lastUsedTime)).append("\n");
+        if (stat.firstInstallTime > 0L) msg.append("安装时间  ").append(StorageScanner.formatTime(stat.firstInstallTime)).append("\n");
+        msg.append("\n估算说明：系统未向本机第三方应用开放按应用的电池统计，耗电数值按前台时长折算，仅用于比较应用耗电的相对高低，不代表实际电量。");
+        AlertDialog dialog = new AlertDialog.Builder(host)
+                .setTitle(stat.label)
+                .setMessage(msg.toString())
+                .setNegativeButton("关闭", null)
+                .setPositiveButton("应用信息", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) { openAppDetails(stat.packageName); }
+                }).show();
+        styleDialog(dialog, false);
+    }
+
+    private void startUsageScan(int period) {
+        startUsageScan(period, -1);
+    }
+
+    private void startUsageScan(int period, int slotHour) {
+        usagePeriod = period;
+        usageSlotHour = period == USAGE_PERIOD_DAY ? slotHour : -1;
+        if (!usageGranted || executor == null) return;
+        usageLoading = true;
+        usageSnapshot = null;
+        final int generation = ++usageGeneration;
+        final int scanPeriod = period;
+        final int scanSlot = usageSlotHour;
+        final Context appContext = host.getApplicationContext();
+        executor.execute(new Runnable() {
+            @Override public void run() {
+                final UsageScanner.UsageSnapshot snapshot = UsageScanner.scanUsage(appContext, scanPeriod, scanSlot);
+                mainHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (!isActive() || generation != usageGeneration) return;
+                        usageLoading = false;
+                        usageLoaded = true;
+                        usageSnapshot = snapshot;
+                        if (currentTab == TAB_USAGE || currentTab == TAB_BATTERY) refreshVisibleUi();
+                    }
+                });
+            }
+        });
     }
 
     private FilePage buildFilePage(int kind) {
@@ -1441,10 +2315,10 @@ public final class CleanerPanel extends LinearLayout {
         words.addView(page.summary, margins(wrapWrap(), 0, 2, 0, 0));
         heading.addView(words, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         page.selectAllButton = UiKit.outlineButton(host, "全选", accent, UiKit.alpha(accent, 160));
-        page.selectAllButton.setTextSize(compactChrome ? 13 : 14);
-        page.selectAllButton.setMinHeight(UiKit.dp(host, compactChrome ? 30 : 32));
-        page.selectAllButton.setMinWidth(UiKit.dp(host, compactChrome ? 88 : 96));
-        page.selectAllButton.setPadding(UiKit.dp(host, 11), UiKit.dp(host, 3), UiKit.dp(host, 11), UiKit.dp(host, 3));
+        page.selectAllButton.setTextSize(15);
+        page.selectAllButton.setMinHeight(UiKit.dp(host, 46));
+        page.selectAllButton.setMinWidth(UiKit.dp(host, 106));
+        page.selectAllButton.setPadding(UiKit.dp(host, 16), UiKit.dp(host, 8), UiKit.dp(host, 16), UiKit.dp(host, 8));
         page.selectAllButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View view) {
                 if (scanResult == null) return;
@@ -1505,13 +2379,13 @@ public final class CleanerPanel extends LinearLayout {
 
         LinearLayout action = UiKit.row(host);
         action.setBackground(UiKit.outlined(UiKit.CARD, UiKit.STROKE, 18, 1, host));
-        action.setPadding(UiKit.dp(host, 15), UiKit.dp(host, compactChrome ? 3 : 4), UiKit.dp(host, 10), UiKit.dp(host, compactChrome ? 3 : 4));
-        page.selectedLabel = UiKit.text(host, "已选 0 项 · 0 B", compactChrome ? 13.5f : 14.5f, UiKit.SECONDARY, false);
+        action.setPadding(UiKit.dp(host, 15), UiKit.dp(host, compactChrome ? 6 : 7), UiKit.dp(host, 10), UiKit.dp(host, compactChrome ? 6 : 7));
+        page.selectedLabel = UiKit.text(host, "已选 0 项 · 0 B", compactChrome ? 14f : 15f, UiKit.SECONDARY, false);
         action.addView(page.selectedLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         page.deleteButton = bigButton("删除所选", UiKit.RED, Color.rgb(42, 9, 17), accent);
-        page.deleteButton.setTextSize(compactChrome ? 13.5f : 14.5f);
-        page.deleteButton.setMinHeight(UiKit.dp(host, compactChrome ? 30 : 34));
-        page.deleteButton.setPadding(UiKit.dp(host, 15), UiKit.dp(host, 4), UiKit.dp(host, 15), UiKit.dp(host, 4));
+        page.deleteButton.setTextSize(compactChrome ? 15f : 16f);
+        page.deleteButton.setMinHeight(UiKit.dp(host, 46));
+        page.deleteButton.setPadding(UiKit.dp(host, 18), UiKit.dp(host, 8), UiKit.dp(host, 18), UiKit.dp(host, 8));
         LinearLayout.LayoutParams delLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         delLp.leftMargin = UiKit.dp(host, 10);
@@ -1630,9 +2504,9 @@ public final class CleanerPanel extends LinearLayout {
         note.setLineSpacing(0, 1.17f);
         col.addView(note, margins(matchWrap(), 0, 13, 0, 0));
         TextView delete = bigButton("删除此文件", UiKit.RED, Color.rgb(42, 9, 17), accent);
-        delete.setTextSize(15);
-        delete.setMinHeight(UiKit.dp(host, 44));
-        delete.setPadding(UiKit.dp(host, 16), UiKit.dp(host, 7), UiKit.dp(host, 16), UiKit.dp(host, 7));
+        delete.setTextSize(16.5f);
+        delete.setMinHeight(UiKit.dp(host, 50));
+        delete.setPadding(UiKit.dp(host, 18), UiKit.dp(host, 10), UiKit.dp(host, 18), UiKit.dp(host, 10));
         delete.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View view) {
                 FileItem target = findFocusedFile(page.kind);
@@ -1678,34 +2552,29 @@ public final class CleanerPanel extends LinearLayout {
         @Override public View getView(int position, View convertView, ViewGroup parent) {
             final FileHolder holder;
             LinearLayout outer;
-            int checkSize = UiKit.dp(host, compactChrome ? 36 : 40);
-            int badgeSize = UiKit.dp(host, compactChrome ? 34 : 38);
+            int checkSize = UiKit.dp(host, compactChrome ? 48 : 52);
+            int badgeSize = UiKit.dp(host, compactChrome ? 42 : 46);
             if (convertView == null) {
                 outer = new LinearLayout(host);
                 outer.setOrientation(LinearLayout.VERTICAL);
-                outer.setPadding(0, 0, 0, UiKit.dp(host, compactChrome ? 3 : 4));
+                outer.setPadding(0, 0, 0, UiKit.dp(host, compactChrome ? 5 : 7));
                 LinearLayout card = UiKit.row(host);
-                card.setPadding(UiKit.dp(host, compactChrome ? 3 : 4), UiKit.dp(host, compactChrome ? 3 : 4),
-                        UiKit.dp(host, listColumns > 1 ? 8 : 11), UiKit.dp(host, compactChrome ? 3 : 4));
+                card.setPadding(UiKit.dp(host, compactChrome ? 3 : 4), UiKit.dp(host, compactChrome ? 5 : 7),
+                        UiKit.dp(host, listColumns > 1 ? 8 : 12), UiKit.dp(host, compactChrome ? 5 : 7));
                 holder = new FileHolder();
                 holder.card = card;
-                holder.check = UiKit.checkbox(host, "");
-                holder.check.setPadding(0, 0, 0, 0);
-                holder.check.setMinimumHeight(0);
-                holder.check.setMinHeight(0);
-                holder.check.setMinimumWidth(0);
-                holder.check.setMinWidth(0);
+                holder.check = new UiKit.CheckView(host, fileAccent(kind), 30f);
                 card.addView(holder.check, new LinearLayout.LayoutParams(checkSize, checkSize));
-                holder.badge = UiKit.medium(host, "", listColumns > 1 ? 11.5f : 12.5f, UiKit.TEXT);
+                holder.badge = UiKit.medium(host, "", listColumns > 1 ? 12.5f : 13.5f, UiKit.TEXT);
                 holder.badge.setGravity(Gravity.CENTER);
                 card.addView(holder.badge, new LinearLayout.LayoutParams(badgeSize, badgeSize));
                 LinearLayout middle = new LinearLayout(host);
                 middle.setOrientation(LinearLayout.VERTICAL);
-                holder.name = UiKit.medium(host, "", listColumns > 1 ? 15 : 16, UiKit.TEXT);
+                holder.name = UiKit.medium(host, "", listColumns > 1 ? 15.5f : 16.5f, UiKit.TEXT);
                 holder.name.setMaxLines(1);
                 holder.name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
                 middle.addView(holder.name);
-                holder.parent = UiKit.text(host, "", listColumns > 1 ? 11 : 11.5f, UiKit.SECONDARY, false);
+                holder.parent = UiKit.text(host, "", listColumns > 1 ? 12f : 12.5f, UiKit.SECONDARY, false);
                 holder.parent.setMaxLines(1);
                 holder.parent.setEllipsize(TextUtils.TruncateAt.MIDDLE);
                 middle.addView(holder.parent, margins(wrapWrap(), 0, 1, 0, 0));
@@ -1716,13 +2585,13 @@ public final class CleanerPanel extends LinearLayout {
                 LinearLayout right = new LinearLayout(host);
                 right.setOrientation(LinearLayout.VERTICAL);
                 right.setGravity(Gravity.END);
-                right.setMinimumWidth(UiKit.dp(host, listColumns > 1 ? 82 : 94));
-                holder.size = UiKit.text(host, "", listColumns > 1 ? 17.5f : 19, UiKit.TEXT, true);
+                right.setMinimumWidth(UiKit.dp(host, listColumns > 1 ? 88 : 100));
+                holder.size = UiKit.text(host, "", listColumns > 1 ? 18.5f : 20, UiKit.TEXT, true);
                 holder.size.setGravity(Gravity.END);
                 right.addView(holder.size);
-                holder.date = UiKit.text(host, "", listColumns > 1 ? 10.5f : 11.5f, UiKit.SECONDARY, false);
+                holder.date = UiKit.text(host, "", listColumns > 1 ? 11.5f : 12.5f, UiKit.SECONDARY, false);
                 holder.date.setGravity(Gravity.END);
-                right.addView(holder.date, margins(wrapWrap(), 0, 2, 0, 0));
+                right.addView(holder.date, margins(wrapWrap(), 0, 3, 0, 0));
                 card.addView(right);
                 outer.addView(card, new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -1760,11 +2629,12 @@ public final class CleanerPanel extends LinearLayout {
             final boolean focused = splitInspector && item.path.equals(focusedFilePaths[kind - 1]);
             int fill = isSelected ? Color.rgb(24, 48, 64) : focused ? UiKit.CARD_ALT : UiKit.CARD;
             holder.card.setBackground(UiKit.rippleOutlined(fill, isSelected || focused ? accent : UiKit.STROKE, 15, host));
-            holder.check.setOnCheckedChangeListener(null);
             holder.check.setChecked(isSelected);
             holder.check.setContentDescription((isSelected ? "取消选择 " : "选择 ") + item.name);
-            holder.check.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-                @Override public void onCheckedChanged(CompoundButton button, boolean checked) {
+            holder.check.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    boolean checked = !holder.check.isChecked();
+                    holder.check.setChecked(checked);
                     if (checked) selected.add(item.path); else selected.remove(item.path);
                     updateFilePage(kind);
                 }
@@ -1788,7 +2658,7 @@ public final class CleanerPanel extends LinearLayout {
 
         private final class FileHolder {
             LinearLayout card;
-            CheckBox check;
+            UiKit.CheckView check;
             TextView badge;
             TextView name;
             TextView parent;
@@ -1998,8 +2868,23 @@ public final class CleanerPanel extends LinearLayout {
     private void styleDialog(AlertDialog dialog, boolean destructive) {
         Button positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
         Button negative = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
-        if (positive != null) positive.setTextColor(destructive ? UiKit.RED : UiKit.ACCENT);
-        if (negative != null) negative.setTextColor(UiKit.SECONDARY);
+        int minHeight = UiKit.dp(host, 48);
+        int padH = UiKit.dp(host, 18);
+        int padV = UiKit.dp(host, 10);
+        if (positive != null) {
+            positive.setTextColor(destructive ? UiKit.RED : UiKit.ACCENT);
+            positive.setTextSize(16.5f);
+            positive.setMinHeight(minHeight);
+            positive.setMinWidth(UiKit.dp(host, 84));
+            positive.setPadding(padH, padV, padH, padV);
+        }
+        if (negative != null) {
+            negative.setTextColor(UiKit.SECONDARY);
+            negative.setTextSize(16.5f);
+            negative.setMinHeight(minHeight);
+            negative.setMinWidth(UiKit.dp(host, 84));
+            negative.setPadding(padH, padV, padH, padV);
+        }
     }
 
     private void performDelete(int kind, List<FileItem> chosen) {
@@ -2083,6 +2968,10 @@ public final class CleanerPanel extends LinearLayout {
         if (usageGranted && !newUsage) {
             allApps = new ArrayList<>();
             appsLoaded = false;
+            usageGeneration++;
+            usageLoading = false;
+            usageLoaded = false;
+            usageSnapshot = null;
         }
         if (allFilesGranted && !newFiles) {
             fileScanGeneration++;
@@ -2101,7 +2990,8 @@ public final class CleanerPanel extends LinearLayout {
         if (!uiBuilt) return;
         updateHeader();
         updateNavCounts();
-        if (currentTab == TAB_OVERVIEW || currentTab == TAB_APPS) showTab(currentTab);
+        if (currentTab == TAB_OVERVIEW || currentTab == TAB_APPS
+                || currentTab == TAB_USAGE || currentTab == TAB_BATTERY) showTab(currentTab);
         else {
             for (int k = StorageScanner.KIND_APK; k <= StorageScanner.KIND_OTHER; k++) updateFilePage(k);
         }
@@ -2152,11 +3042,14 @@ public final class CleanerPanel extends LinearLayout {
     private void onRefreshClicked() {
         if (isBusy()) return;
         boolean started = false;
+        if (usageGranted) { startUsageScan(usagePeriod, usageSlotHour); started = true; }
         if (usageGranted && !appsLoading) { startAppsScan(); started = true; }
         if (allFilesGranted && !scanningFiles) { startFileScan(); started = true; }
         if (!started) {
             showTab(TAB_OVERVIEW);
             Toast.makeText(host, "先在总览中点『去授权』，或运行随包 ADB 授权脚本。", Toast.LENGTH_LONG).show();
+        } else if (currentTab == TAB_USAGE || currentTab == TAB_BATTERY) {
+            refreshVisibleUi();
         }
     }
 
