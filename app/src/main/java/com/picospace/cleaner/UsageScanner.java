@@ -25,6 +25,7 @@ final class UsageScanner {
     static final int PERIOD_HOUR = 0;
     static final int PERIOD_DAY = 1;
     static final int PERIOD_MONTH = 2;
+    static final int PERIOD_WEEK = 3;
 
     /** Rough foreground power assumption used only when the system entity has no per-uid power. */
     static final double ESTIMATE_MA = 350.0d;
@@ -46,58 +47,100 @@ final class UsageScanner {
         boolean available;
         boolean systemPowerAvailable;
         boolean partialCoverage;
+        boolean monthPartialProbe;
         long coverageStartMs;
-        /** Selected 2-hour slot start hour (0..22, even) inside today, or -1 for the whole day. */
-        int slotHour = -1;
+        /**
+         * Selectable range inside the period, expressed in period units (exclusive end):
+         * DAY hours 0..24, WEEK days 0..7 (Monday-based), MONTH day-of-month index 0..daysInMonth.
+         * Full range when rangeStartUnit == 0 and rangeEndUnit == totalUnits.
+         */
+        int rangeStartUnit = 0;
+        int rangeEndUnit = 0;
+        int totalUnits = 0;
+        /**
+         * Wall-clock time during which at least one app was in the foreground (union of all
+         * foreground intervals). Multiple simultaneous apps are counted once, so this differs
+         * from the sum of per-app usage times.
+         */
+        long systemUsageMs;
         final ArrayList<UsageEntry> entries = new ArrayList<>();
     }
 
     private UsageScanner() {}
 
     static UsageSnapshot scanUsage(Context context, int period) {
-        return scanUsage(context, period, -1);
+        return scanUsage(context, period, -1, -1);
     }
 
     /**
-     * @param slotHour only used for {@link #PERIOD_DAY}: an even hour 0..22 selecting that 2-hour slot
-     *                 of today, or negative to scan the whole day.
+     * Scans an explicit sub-range of the current calendar period.
+     *
+     * @param startUnit inclusive start in period units (DAY hours, WEEK days since Monday, MONTH day index)
+     * @param endUnit   exclusive end in the same units; negative or out of bounds falls back to the full period
      */
-    static UsageSnapshot scanUsage(Context context, int period, int slotHour) {
+    static UsageSnapshot scanUsage(Context context, int period, int startUnit, int endUnit) {
         Context appContext = context.getApplicationContext();
         long now = System.currentTimeMillis();
         UsageSnapshot snap = new UsageSnapshot();
         snap.period = period;
         Calendar cal = Calendar.getInstance();
         cal.setTimeInMillis(now);
+        long periodStart;
+        long unitMs;
+        int totalUnits;
         if (period == PERIOD_HOUR) {
             cal.set(Calendar.MINUTE, 0);
             cal.set(Calendar.SECOND, 0);
             cal.set(Calendar.MILLISECOND, 0);
-        } else if (period == PERIOD_MONTH) {
+            periodStart = cal.getTimeInMillis();
+            unitMs = 3600000L;
+            totalUnits = 1;
+        } else if (period == PERIOD_DAY) {
+            cal.set(Calendar.HOUR_OF_DAY, 0);
+            cal.set(Calendar.MINUTE, 0);
+            cal.set(Calendar.SECOND, 0);
+            cal.set(Calendar.MILLISECOND, 0);
+            periodStart = cal.getTimeInMillis();
+            unitMs = 3600000L;
+            totalUnits = 24;
+        } else if (period == PERIOD_WEEK) {
+            // Calendar week starting Monday 00:00 (Chinese convention).
+            int dayOfWeek = cal.get(Calendar.DAY_OF_WEEK);
+            int daysSinceMonday = dayOfWeek == Calendar.SUNDAY ? 6 : dayOfWeek - Calendar.MONDAY;
+            cal.add(Calendar.DAY_OF_MONTH, -daysSinceMonday);
+            cal.set(Calendar.HOUR_OF_DAY, 0);
+            cal.set(Calendar.MINUTE, 0);
+            cal.set(Calendar.SECOND, 0);
+            cal.set(Calendar.MILLISECOND, 0);
+            periodStart = cal.getTimeInMillis();
+            unitMs = 24L * 3600000L;
+            totalUnits = 7;
+        } else {
             cal.set(Calendar.DAY_OF_MONTH, 1);
             cal.set(Calendar.HOUR_OF_DAY, 0);
             cal.set(Calendar.MINUTE, 0);
             cal.set(Calendar.SECOND, 0);
             cal.set(Calendar.MILLISECOND, 0);
-        } else {
-            cal.set(Calendar.HOUR_OF_DAY, 0);
-            cal.set(Calendar.MINUTE, 0);
-            cal.set(Calendar.SECOND, 0);
-            cal.set(Calendar.MILLISECOND, 0);
+            periodStart = cal.getTimeInMillis();
+            unitMs = 24L * 3600000L;
+            totalUnits = cal.getActualMaximum(Calendar.DAY_OF_MONTH);
         }
-        long dayStartMs = cal.getTimeInMillis();
-        if (period == PERIOD_DAY && slotHour >= 0 && slotHour <= 22 && (slotHour % 2 == 0)) {
-            long slotStart = dayStartMs + slotHour * 3600000L;
-            long slotEnd = slotStart + 2L * 3600000L;
-            snap.slotHour = slotHour;
-            snap.startMs = slotStart;
-            // Future slots have no events yet; clamp so the range stays valid.
-            snap.endMs = Math.max(slotStart, Math.min(now, slotEnd));
-        } else {
-            snap.startMs = dayStartMs;
-            snap.endMs = now;
+        int start = startUnit;
+        int end = endUnit;
+        boolean full = start < 0 || end < 0 || end > totalUnits || start >= end;
+        if (full) {
+            start = 0;
+            end = totalUnits;
         }
-        snap.rangeLabel = rangeLabel(period, snap.startMs, snap.endMs, snap.slotHour, dayStartMs, now);
+        snap.rangeStartUnit = start;
+        snap.rangeEndUnit = end;
+        snap.totalUnits = totalUnits;
+        long rangeStart = periodStart + start * unitMs;
+        long rangeEndExclusive = periodStart + end * unitMs;
+        snap.startMs = rangeStart;
+        snap.endMs = Math.max(rangeStart, Math.min(now, rangeEndExclusive));
+        snap.monthPartialProbe = period == PERIOD_MONTH && full;
+        snap.rangeLabel = rangeLabel(snap, periodStart, unitMs, totalUnits, now);
 
         UsageStatsManager usm = null;
         try {
@@ -106,30 +149,34 @@ final class UsageScanner {
         if (usm == null) return snap;
 
         Map<String, long[]> totals = new HashMap<>();
+        long[] systemAcc = new long[1];
         try {
-            if (period == PERIOD_HOUR) {
-                // Query from the start of today so an activity resumed before this hour is still counted correctly.
-                collectEvents(usm, dayStartMs, snap.startMs, snap.endMs, totals);
-            } else if (period == PERIOD_DAY) {
-                // Day and 2-hour slot views both start tracking from midnight so an activity already in the
-                // foreground when the slot begins is counted from the slot boundary instead of being missed.
-                collectEvents(usm, dayStartMs, snap.startMs, snap.endMs, totals);
-            } else {
+            if (snap.monthPartialProbe) {
                 // PICO's daily/monthly UsageStats buckets can start at boot or stats creation instead of the
                 // calendar boundary. Reconstruct the calendar month from activity events instead.
                 long probeFrom = Math.max(0L, snap.startMs - 45L * 24L * 3600L * 1000L);
-                long earliest = collectEvents(usm, probeFrom, snap.startMs, snap.endMs, totals);
+                long earliest = collectEvents(usm, probeFrom, snap.startMs, snap.endMs, totals, systemAcc);
                 if (earliest > snap.startMs + 10L * 60L * 1000L) {
                     snap.partialCoverage = true;
                     snap.coverageStartMs = earliest;
                     snap.rangeLabel = "本月 · " + new SimpleDateFormat("M月d日", Locale.CHINA).format(new Date(earliest))
                             + "起（系统只保留近期事件）";
                 }
+            } else {
+                // Track from the start of the containing period so activities already in the foreground when the
+                // selected range begins are counted from the range boundary instead of being missed.
+                long earliest = collectEvents(usm, periodStart, snap.startMs, snap.endMs, totals, systemAcc);
+                if (!full && earliest > snap.startMs + 10L * 60L * 1000L && snap.startMs < now) {
+                    snap.partialCoverage = true;
+                    snap.coverageStartMs = earliest;
+                    snap.rangeLabel = snap.rangeLabel + "（系统只保留近期事件）";
+                }
             }
             snap.available = true;
         } catch (Throwable ignored) {
             snap.available = false;
         }
+        snap.systemUsageMs = systemAcc[0];
 
         for (Map.Entry<String, long[]> e : totals.entrySet()) {
             long fg = e.getValue()[0];
@@ -152,12 +199,16 @@ final class UsageScanner {
         return snap;
     }
 
-    /** Adds foreground time overlapping [start, end] and returns the earliest event timestamp seen, or -1. */
+    /**
+     * Adds foreground time overlapping [start, end], accumulates the union of all foreground
+     * intervals into systemAcc, and returns the earliest event timestamp seen, or -1.
+     */
     private static long collectEvents(UsageStatsManager usm, long queryFrom, long start, long end,
-                                      Map<String, long[]> totals) {
+                                      Map<String, long[]> totals, long[] systemAcc) {
         UsageEvents events = usm.queryEvents(queryFrom, end);
         if (events == null) return -1L;
         long earliest = Long.MAX_VALUE;
+        long unionStart = -1L;
         HashMap<String, Long> activeSince = new HashMap<>();
         UsageEvents.Event event = new UsageEvents.Event();
         while (events.hasNextEvent()) {
@@ -169,7 +220,10 @@ final class UsageScanner {
             if (rawTs < earliest) earliest = rawTs;
             long ts = Math.max(start, Math.min(end, rawTs));
             if (type == UsageEvents.Event.ACTIVITY_RESUMED) {
-                if (!activeSince.containsKey(pkg)) activeSince.put(pkg, rawTs);
+                if (!activeSince.containsKey(pkg)) {
+                    if (activeSince.isEmpty()) unionStart = rawTs;
+                    activeSince.put(pkg, rawTs);
+                }
                 if (rawTs >= start) touchLastUsed(totals, pkg, ts);
             } else if (type == UsageEvents.Event.ACTIVITY_PAUSED
                     || type == UsageEvents.Event.ACTIVITY_STOPPED) {
@@ -178,6 +232,14 @@ final class UsageScanner {
                     long segStart = Math.max(began, start);
                     long segEnd = Math.min(rawTs, end);
                     if (segEnd > segStart) addForeground(totals, pkg, segEnd - segStart);
+                    if (activeSince.isEmpty() && unionStart >= 0L) {
+                        long systemStart = Math.max(unionStart, start);
+                        long systemEnd = Math.min(rawTs, end);
+                        if (systemEnd > systemStart) {
+                            systemAcc[0] = saturatedAdd(systemAcc[0], systemEnd - systemStart);
+                        }
+                        unionStart = -1L;
+                    }
                 }
                 if (rawTs >= start) touchLastUsed(totals, pkg, ts);
             }
@@ -188,6 +250,12 @@ final class UsageScanner {
             if (end > segStart) {
                 addForeground(totals, active.getKey(), end - segStart);
                 touchLastUsed(totals, active.getKey(), end);
+            }
+        }
+        if (!activeSince.isEmpty() && unionStart >= 0L) {
+            long systemStart = Math.max(unionStart, start);
+            if (end > systemStart) {
+                systemAcc[0] = saturatedAdd(systemAcc[0], end - systemStart);
             }
         }
         return earliest == Long.MAX_VALUE ? -1L : earliest;
@@ -269,26 +337,43 @@ final class UsageScanner {
         return a + Math.max(0L, b);
     }
 
-    private static String rangeLabel(int period, long startMs, long endMs, int slotHour,
-                                     long dayStartMs, long now) {
+    private static String rangeLabel(UsageSnapshot snap, long periodStart, long unitMs, int totalUnits, long now) {
         SimpleDateFormat day = new SimpleDateFormat("M月d日", Locale.CHINA);
-        if (period == PERIOD_HOUR) {
-            SimpleDateFormat hour = new SimpleDateFormat("HH:mm", Locale.CHINA);
-            return "本小时 · " + hour.format(new Date(startMs)) + "–" + hour.format(new Date(endMs));
+        SimpleDateFormat hour = new SimpleDateFormat("HH:mm", Locale.CHINA);
+        boolean full = snap.rangeStartUnit == 0 && snap.rangeEndUnit == totalUnits;
+        long rangeStart = periodStart + snap.rangeStartUnit * unitMs;
+        long rangeEndExclusive = periodStart + snap.rangeEndUnit * unitMs;
+        boolean future = rangeStart > now;
+        if (snap.period == PERIOD_HOUR) {
+            return "本小时 · " + hour.format(new Date(snap.startMs)) + "–" + hour.format(new Date(snap.endMs));
         }
-        if (period == PERIOD_MONTH) {
-            return "本月 · " + new SimpleDateFormat("yyyy年M月", Locale.CHINA).format(new Date(endMs));
+        if (snap.period == PERIOD_DAY) {
+            if (full) return "今日 · " + day.format(new Date(snap.endMs));
+            String endText = snap.rangeEndUnit >= 24 ? "24:00" : String.format(Locale.CHINA, "%02d:00", snap.rangeEndUnit);
+            String startText = String.format(Locale.CHINA, "%02d:00", snap.rangeStartUnit);
+            return "今日 " + startText + "–" + endText + (future ? "（尚未开始）" : "");
         }
-        if (slotHour >= 0) {
-            long slotStart = dayStartMs + slotHour * 3600000L;
-            long slotEnd = slotStart + 2L * 3600000L;
-            SimpleDateFormat hour = new SimpleDateFormat("HH:mm", Locale.CHINA);
-            String startText = hour.format(new Date(slotStart));
-            String endText = slotHour == 22 ? "24:00" : hour.format(new Date(slotEnd));
-            if (now < slotStart) return "今日 " + startText + "–" + endText + "（尚未开始）";
-            return "今日 " + startText + "–" + endText;
+        if (snap.period == PERIOD_WEEK) {
+            long lastDayMs = periodStart + (snap.rangeEndUnit - 1) * unitMs;
+            String startText = day.format(new Date(rangeStart));
+            String endText = day.format(new Date(Math.min(now, lastDayMs)));
+            if (full) {
+                return "本周 · " + (startText.equals(endText) ? endText : startText + "–" + endText);
+            }
+            String span = startText.equals(day.format(new Date(lastDayMs))) ? startText : startText + "–" + day.format(new Date(lastDayMs));
+            return "本周 " + span + (future ? "（尚未开始）" : "");
         }
-        return "今日 · " + day.format(new Date(endMs));
+        if (snap.period == PERIOD_MONTH) {
+            if (full) {
+                return "本月 · " + new SimpleDateFormat("yyyy年M月", Locale.CHINA).format(new Date(snap.endMs));
+            }
+            long lastDayMs = periodStart + (snap.rangeEndUnit - 1) * unitMs;
+            String startText = day.format(new Date(rangeStart));
+            String lastText = day.format(new Date(lastDayMs));
+            String span = startText.equals(lastText) ? startText : startText + "–" + lastText;
+            return "本月 " + span + (future ? "（尚未开始）" : "");
+        }
+        return "";
     }
 
     static String formatDuration(long millis) {

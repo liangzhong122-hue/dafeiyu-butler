@@ -52,7 +52,7 @@
 - `app/build.gradle.kts`、`AndroidManifest.xml`：版本、SDK、PICO Spatial 依赖、正式包名、窗口容器、权限。
 - 同包的 `Main.kt`、`SpatialMainActivity.kt`、`SpatialApplication.kt`：原生空间窗口容器与生命周期桥接、宿主尺寸/配置变化、权限流程和页面入口。
 - `CleanerPanel.java`：主界面布局与列表，应用筛选/排序、详卡、文件和清理确认。改排序不要只改列表，还要更新选中详情。
-- `StorageOverviewBar.java`：总览粗条、颜色、图例、缩放；改统计口径时它和概览字符串必须一起核对。
+- `StorageDonutView.java`、`ProportionBarView.java`：总览环形图、右侧图例每行的占比横条（颜色、比例、缩放）；`buildDonutLegend()` 组装图例。总览已不再提供构成条 / 环形图切换，改统计口径时把它们和概览字符串一起核对。
 - `StorageScanner.java`：应用统计与共享存储扫描；`Models.java` 定义 `AppStat` / `FileItem` / `ScanResult`，`UiKit.java` 负责颜色、密度换算、圆角背景与控件绘制。统计口径、降级与线程规则遵循 `docs/DEVELOPMENT.md`。
 - `app/src/main/res/`：PICO 主题、窗口尺寸/比例配置、字符串、drawable 图标。正式和 stage 资源差异不要误合并。
 - `docs/`：功能事实、发布流程和版本记录；发布前一并更新。
@@ -95,3 +95,30 @@
 - 已通过离线 release 编译与本地签名（本机需只设置 `ANDROID_USER_HOME`、不要同时设置 `ANDROID_PREFS_ROOT`，否则 AGP 会因重复路径拒绝配置；插件脚本 `build-signed.ps1` 当前同时注入两者，执行前需注意）。
 - 已在 PICO Space Pro 真机（Android 16）安装本地签名包验证：侧栏两分组默认展开、点击收起 / 展开及无障碍描述、信息查看两页打开与小时/日/月切换、日下 2 小时时段选择与周期复位、两页柱状图总览显示与随周期刷新、整页滚动、耗电估算提示/排行、排序升降序、环形图切换、文件勾选；`SystemHealthManager` 因 `BATTERY_STATS` 系统权限被拒，按设计回退估算。环形图与柱状图的纯视觉细节仍需人工在头显过目（空间内容截屏为空白）。
 - v1.5.0 源码改动已整理为发布提交；后续 GitHub 推送、标签、GitHub Release 与 VibeLab 送审以上述远端和平台的实际状态为准，v1.4.0 审核与在线状态需现查。
+
+
+## 十、v1.5.1 本地修订（2027-01-01，未上架）
+
+- 修正时长统计口径：新增 `UsageSnapshot.systemUsageMs`（各应用前台区间并集，多应用同时使用只计一次），使用时长页汇总卡与耗电页概览改为显示“系统使用时间”，不再展示可能重叠累加的应用总时长；使用时长柱状图首柱显示“系统使用”，应用占比改以系统使用时间为分母（“占系统”）。
+- 统计周期新增“周”（周一 0 点至当前），与小时 / 日 / 月并列；日下 2 小时时段选择保持不变。
+- 版本升至 `1.5.1` / `versionCode 11`；仅本地构建与真机验证，未提交 VibeLab 送审、未上架。VibeLab 上 v1.5.0（`version_id` `7725717017801523226`）已进入人工审核（状态 2），不要用 v1.5.1 覆盖它。
+
+
+## 十一、v1.6.0 空间腾挪（2027-01-01，本地构建）
+
+- 新增侧栏“空间腾挪”（存储管理下）：文件搬家（共享存储顶层目录/文件 → U 盘指定子目录，逐文件 SHA-256 校验后删源，可在记录中恢复到原位；本体冲突先确认覆盖）与应用备份（单 APK 备份到 U 盘，卸载后经系统安装界面重新安装；数据/进度不备份）。
+- 实测结论：PICO Space Pro 上 USB NTFS 盘的 `StorageVolume.getDirectory()` 为 `/mnt/media_rw/<UUID>`，`MANAGE_EXTERNAL_STORAGE` 可读写（`/storage/<UUID>` 不存在）；`Android/data`、`Android/obb` 不可读写；其他应用 `sourceDir` APK 可读；当前 68 个用户应用均为单 APK，拆分 APK 暂不支持备份。系统安装确认需用 `ACTION_VIEW` + 应用内只读 `ApkProvider`（`content://com.picospace.cleaner.apks/...`），PackageInstaller 会话在本机未触发用户确认。
+- 新增 `REQUEST_DELETE_PACKAGES`、`REQUEST_INSTALL_PACKAGES`；仍无 `INTERNET`。搬移记录保存在 SharedPreferences `pico_space_transfer`，每个备份目录另有 manifest/backup.json；U 盘断开通过 `StorageVolumeCallback` + 前台核对提醒（不常驻后台）。
+- 真机已验证：自建 `PICO_MoveTest` 文件夹（4 MiB、含子目录）搬到 U 盘并恢复，文件大小/校验一致；测试 APK `com.picospace.probe` 备份、卸载、系统安装界面重装、删除备份；U 盘名称显示“外置储存 7C589B”。物理拔盘提醒未实测。
+- 版本 `1.6.0` / `versionCode 12`，本地签名包 `app/build/workbuddy-release/PICO-Space-Cleaner-v1.6.0.apk`，SHA-256 `36473abbe7d7f346fb0cc950ca36a84057360c36942d608ca1a5e8330b2f3b53`（若后续无源码改动）。未提交、未推送、未送审；VibeLab 上 v1.5.0 仍为人工审核中，不要覆盖。
+- 侧栏调整：`空间腾挪` 从“存储管理”提升为独立一级分组，侧栏变为“存储管理（5 项）/ 信息查看（2 项）/ 空间腾挪（1 项）”三个默认展开、可收起的组（`NAV_GROUP_STORAGE/INFO/MOVE`、`moveGroupExpanded`）。
+- 侧栏“空间腾挪”下新增“文件搬家”“应用备份”两个子项（`TAB_MOVE_FILES` / `TAB_MOVE_APPS`），页面内原来的标签切换已移除，`createMovePage()` 按 `currentTab` 分支；文件搬移删除源成功后在本体原顶层位置写入 `<名称>_已搬到U盘.txt` 提示文件，恢复时自动删除，扫描时按 `MARKER_SUFFIX` 过滤。真机已验证提示文件生成/内容/恢复后清除与两个子项页面切换。
+- 2027-01-02 四项调整：① 日/周/月下方改为横向滑动选择条（`buildRangeStrip()`，`UsageScanner.scanUsage(period, sub)` 支持日 2 小时段、周单日 sub 0..6、月 7 天段 sub 0..4）；② 存储管理新增图片（`KIND_IMAGE=3`）、音乐（`KIND_MUSIC=4`）分类，`KIND_OTHER=5`，总览、图例、删除与 MediaStore 刷新同步；③ 文件搬家新增视频/图片/音乐快速选择条与媒体来源前置排序；④ 总览图表改用 `ChartToggleView` 图标点击切换 + Toast/文字提示，移除选项按钮。离线构建通过并签名（SHA-256 c77b5cc8…34f8）；2027-01-02 08:00 经 USB 重新 `adb tcpip 5555` 后已安装真机验证：图片文件 815 张/280.2 MiB、音乐文件 31 个；日/周/月选择条与区间切换（日 10–12 未来时段空状态、周 周五 4h32m、月 1–7 日）；耗电页继承所选区间；文件搬家快速选择 视频1/图片8/音乐2 与媒体目录前置；总览图标切换环形图与提示文案。侧栏 11 项在 1600px 高度下需轻微下滑才能看到“应用备份”。
+- 2027-01-02 追加：图片/音乐排除系统目录（`isSystemMediaPath`：隐藏段 + Android/AppSplash；PICO 上 .thumbnails/.gs 共约 407 张被排除，图片由 815 降为约 408）；图片列表与右侧详情增加缩略图预览（`bindThumb`/`decodeThumb`/`thumbCache`/`thumbExecutor`）。构建签名并真机验证：图片 397 张/244.3 MiB（原 815 张，隐藏缓存已排除）、音乐 31 个音频/12.44 MiB（全部来自 ModData / QuestPatcher，无 Android 系统目录）；图片列表行 ImageView 缩略图解码正常（512×288 等采样图），右键检查器有预览；期间修复 `focusedFilePaths` 仍为长度 3 导致音乐页 `ArrayIndexOutOfBoundsException(index=3)` 的崩溃（改为按 `KIND_OTHER`=5 长度）；`bindThumb` 增加同路径等待视图列表去重，避免重复解码与详情预览漏刷新。最终包 SHA-256 42221262…6a60。
+- 2027-01-02 中午：信息查看的日/周/月选择条改为可拖动两端的范围滑块 `RangeSliderView`（日 24h 横条+每 2h 刻度、周 7 天、月按日；松开后重查）。`UsageScanner.scanUsage(period,startUnit,endUnit)` 改为任意起止单位区间。签名包 SHA-256 a7a2d8cc…bf3b 已安装真机验证：日滑块 24h（拖动左端到 10:00 → 10:00–24:00 尚未开始；拖右端到 8:00 被最小跨度限制为 10:00–12:00；再拖为 06:00–08:00 得 9 分钟/1 应用）；周滑块整周 31 应用；月滑块整月 15 应用、拖左端到第 7 日得 7–31 日（尚未开始）。滑块节点描述包含当前区间，无崩溃。
+- 2027-01-02 追加：各文件页新增排序栏（大小 / 名称 / 类型 + 升序/降序）与快速选择栏（≥ N MB 输入 + 实时数量/体积 + 选中/取消）。真机验证图片页：名称升序（011_…）、类型升序（gif→heic→jpeg…）、切降序反转、大小恢复降序；阈值改 10 MB 提示“8 个 · 109.0 MiB”，点选中得“已选 8 项 · 109.0 MiB”，再点取消。最终包 SHA-256 73da394a…dba1。
+- 2027-01-02 追加：视频/图片/音乐默认文件夹聚合视图（FilesAdapter 文件夹行 + enterFolder + 顶部「按文件夹/全部展示/返回文件夹」切换；排序、快速选择仅在文件列表视图可用）。真机验证图片页：进入为“共 306 个文件夹 · 398 张图片 · 245.2 MiB”，按体积展示 DCIM(11 文件 125.3 MiB)、DCIM/Screenshots(30 文件 32.11 MiB)、DCIM/UseePlus/PIC、Download…；点 DCIM 进入“文件夹 DCIM · 11 张图片 · 合计 125.3 MiB”，排序/快速选择/缩略图正常；返回文件夹列表成功；点「全部展示」得“共 398 张图片 · 245.2 MiB”平铺与“全部展示 · 图片文件”面包屑。视频/音乐共用同一路径，自动验证时头显被投屏应用抢占未单独复测。最终包 SHA-256 36473abb…3b53。
+- 2027-01-02 追加：总览去掉构成条 / 环形图切换（删除 `ChartToggleView`、`StorageOverviewBar`、`overviewShowDonut`、`buildStorageLegend`），固定环形图；右侧图例 `buildDonutLegend()` 每行改为「色点 + 名称 + `ProportionBarView` 占比横条 + 百分比」，横条底轨为已用空间 100%，填充 = 该项/已用，色与环形图扇区一致，未细分灰色。已装真机验证总览：环形图 190dp 位于左侧，右侧 7 行横条与百分比（应用 98.1%、安装包 0.8%、视频 0.4%、图片 0.2%、音乐 <0.1%、其他 0%、未细分 0.5%），图例整体高度与环形图齐平；构建签名包 SHA-256 75BAE13E…4292（23,535,936 字节，本地证书 b0c32920…095b31）。
+- 2027-01-02 追加：① 快速选择预设阈值按分类区分（`defaultQuickMb(kind)`：视频 500 MB、图片/音乐 1 MB、安装包与其他 100 MB），真机验证图片 1→“≥ 1 MB：45 个 · 188.9 MiB”、视频 500→“暂无符合条件”、音乐 1→“≥ 1 MB：4 个 · 9.66 MiB”、安装包 100→“3 个 · 861.5 MiB”；② 周/月滑块刻度改为落在单位边界（与手柄吸附同一坐标系）：周 ticks 0..7（标签周一..周日，末端不标字），月在第 0/7/14/21/28 天边界标 1/8/15/22/29 日（距月末<2 天省略）并在月末边界标末日；真机验证月拖左端到单位 6 得“7–31日（尚未开始）”、周拖到单位 3 得“周四–周日”。签名包 SHA-256 8624DB8F…C27F（23,535,936 字节）。
+- 2027-01-02 追加：① 周/月滑块重新对齐：`RangeSliderView` 将刻度线（`tickPositions`）与标签（`labelPositions`/`labelTexts`）分离；周 8 条分界刻度 + 周一…周日居中在 7 格；月按天画 days+1 条分界刻度 + 1/8/15/22/29 日与末日居中在各自日期格（29 天月不重复末日）；日标签仍在刻度上。真机验证周拖到第 4 单位得“周四–周日”（25 应用）、月拖到第 7 天分界得“7–31日（尚未开始）”。② 不可点选部分不再随指针/注视高亮：`AppTheme` 设 `android:defaultFocusHighlightEnabled=false`；新增 `HoverGuard` 在 `CleanerPanel.onLayout` 后遍历视图树关闭不可点控件（非 clickable/longClickable 且非 EditText）的 focusable/focusableInTouchMode（仅状态变化时设置，避免布局循环）；`createScroll()`/`createGrid()` 让 ScrollView/GridView 不可聚焦。真机 dump 验证总览页、使用时长页、图片页不再有 focusable-but-not-clickable 节点（原先 2 个 ScrollView + GridView），可点击控件与点击操作正常。签名包 SHA-256 C00FE53D…5404（23,535,936 字节）。悬停高亮的实际视觉效果仍需人工在头显确认。
+- 2027-01-02 收尾 v2.0.0：侧栏一级分组标题放大加粗（`buildNavGroupHeader`：标题 17.5/18.5 sp 加粗、字距 0.05、强调色半透明底 alpha 38、行高 52/54 dp、箭头 18/19 sp），子栏目仍为 15/15.5 sp 中黑，层级区分明显；`versionName` 升至 `2.0.0`、`versionCode 13`，侧栏底部显示 `v2.0.0 · PICO Spatial`。整体检查：`assembleRelease` 通过（含 lintVital）；`aapt2 dump badging` 确认版本 2.0.0/13、权限仍为原有 5 项且无 INTERNET；清理残留引用（`ChartToggleView`/`StorageOverviewBar`/`overviewShowDonut`/`tickLabels` 已无源码引用）。真机自动走查全部 11 个页面（存储总览、应用占用、安装包、视频、图片、音乐、其他大文件、使用时长、耗电统计、文件搬家、应用备份）均正常；分组折叠/展开正常；图片页 文件夹→进入 DCIM→全部展示→默认阈值 1 MB（45 个/188.9 MiB）→全选/取消→按名称排序正常；使用时长周滑块与耗电估算提示正常。最终包 SHA-256 679E50B7677EF727605EE7F7E424B87FCD1EAF57E937AE70EA4A75F34F0BF332（23,535,936 字节）；未 commit/push/送审。侧栏 11 项加高后 1600px 高度需轻微下滑才能看全“文件搬家/应用备份”，属滚动容器内可接受。

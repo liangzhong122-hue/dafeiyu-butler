@@ -40,6 +40,10 @@ final class UiKit {
     static final int ORANGE_BG = Color.rgb(65, 48, 34);
     static final int PURPLE_BG = Color.rgb(48, 40, 76);
     static final int RED_BG = Color.rgb(72, 37, 49);
+    static final int IMAGE = Color.rgb(247, 155, 196);
+    static final int IMAGE_BG = Color.rgb(64, 38, 52);
+    static final int MUSIC = Color.rgb(110, 210, 235);
+    static final int MUSIC_BG = Color.rgb(26, 54, 68);
 
     private UiKit() {}
 

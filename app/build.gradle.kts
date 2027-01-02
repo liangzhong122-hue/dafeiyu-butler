@@ -13,8 +13,8 @@ android {
         applicationId = "com.picospace.cleaner"
         minSdk = 35
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.5.0"
+        versionCode = 13
+        versionName = "2.0.0"
     }
 
     buildTypes {

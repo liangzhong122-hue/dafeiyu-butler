@@ -32,7 +32,9 @@ import java.util.Set;
 final class StorageScanner {
     static final int KIND_APK = 1;
     static final int KIND_VIDEO = 2;
-    static final int KIND_OTHER = 3;
+    static final int KIND_IMAGE = 3;
+    static final int KIND_MUSIC = 4;
+    static final int KIND_OTHER = 5;
     static final long OTHER_MIN = 50L * 1024L * 1024L;
 
     private static final Set<String> VIDEO_EXT = new HashSet<>(Arrays.asList(
@@ -40,7 +42,19 @@ final class StorageScanner {
             "mpg", "mpeg", "ts", "m2ts", "mts", "3gp", "3g2", "vob",
             "ogv", "rm", "rmvb", "asf", "f4v", "divx", "mxf"
     ));
+    private static final Set<String> IMAGE_EXT = new HashSet<>(Arrays.asList(
+            "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif",
+            "raw", "dng", "avif", "tif", "tiff", "svg", "jfif", "cr2", "nef", "arw"
+    ));
+    private static final Set<String> MUSIC_EXT = new HashSet<>(Arrays.asList(
+            "mp3", "flac", "wav", "aac", "m4a", "ogg", "opus", "wma",
+            "ape", "alac", "mid", "midi", "amr", "dsf", "dff", "aiff", "aif", "mka"
+    ));
     private static final Set<String> APK_EXT = new HashSet<>(Arrays.asList("apk", "apks", "xapk"));
+
+    static boolean isVideoName(String name) { return VIDEO_EXT.contains(extension(name)); }
+    static boolean isImageName(String name) { return IMAGE_EXT.contains(extension(name)); }
+    static boolean isMusicName(String name) { return MUSIC_EXT.contains(extension(name)); }
 
     private StorageScanner() {}
 
@@ -150,7 +164,12 @@ final class StorageScanner {
                     String ext = extension(name);
                     boolean isApk = APK_EXT.contains(ext);
                     boolean isVideo = VIDEO_EXT.contains(ext);
-                    if (!isApk && !isVideo && size < OTHER_MIN) return FileVisitResult.CONTINUE;
+                    boolean isImage = IMAGE_EXT.contains(ext);
+                    boolean isMusic = MUSIC_EXT.contains(ext);
+                    if (!isApk && !isVideo && !isImage && !isMusic && size < OTHER_MIN) return FileVisitResult.CONTINUE;
+                    // Pictures and music inside system folders (Android/, launcher splashes, hidden caches such as
+                    // .thumbnails) are system data, not the user's media, so skip them.
+                    if ((isImage || isMusic) && isSystemMediaPath(root, path)) return FileVisitResult.CONTINUE;
                     try {
                         FileItem item = new FileItem();
                         item.file = path.toFile();
@@ -167,6 +186,12 @@ final class StorageScanner {
                         } else if (isVideo) {
                             item.kind = KIND_VIDEO;
                             result.videos.add(item);
+                        } else if (isImage) {
+                            item.kind = KIND_IMAGE;
+                            result.images.add(item);
+                        } else if (isMusic) {
+                            item.kind = KIND_MUSIC;
+                            result.musics.add(item);
                         } else {
                             item.kind = KIND_OTHER;
                             result.otherBig.add(item);
@@ -191,9 +216,28 @@ final class StorageScanner {
         };
         Collections.sort(result.apks, order);
         Collections.sort(result.videos, order);
+        Collections.sort(result.images, order);
+        Collections.sort(result.musics, order);
         Collections.sort(result.otherBig, order);
         result.elapsedMs = System.currentTimeMillis() - started;
         return result;
+    }
+
+    /** True when the file sits in Android/, AppSplash/ or any hidden directory/file (e.g. .thumbnails). */
+    private static boolean isSystemMediaPath(Path root, Path file) {
+        try {
+            Path rel = root.relativize(file);
+            int count = rel.getNameCount();
+            for (int i = 0; i < count; i++) {
+                String part = rel.getName(i).toString();
+                if (part.isEmpty()) continue;
+                if (part.startsWith(".")) return true;
+                if (i == 0 && ("Android".equalsIgnoreCase(part) || "AppSplash".equalsIgnoreCase(part))) return true;
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static String extension(String name) {

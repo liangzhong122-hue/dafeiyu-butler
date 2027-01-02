@@ -3,10 +3,15 @@ package com.picospace.cleaner;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.AppOpsManager;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.DialogInterface;
+import android.content.IntentFilter;
 import android.content.Intent;
+import android.content.pm.PackageInstaller;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -20,8 +25,14 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
 import android.os.StatFs;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
 import android.provider.Settings;
+import android.text.Editable;
+import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.util.LruCache;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -29,8 +40,10 @@ import android.widget.AbsListView;
 import android.widget.AdapterView;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.GridView;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -40,7 +53,10 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Date;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -58,32 +74,52 @@ public final class CleanerPanel extends LinearLayout {
     private boolean released;
     private static final String APP_VERSION = "v" + BuildConfig.VERSION_NAME;
     private static final int TAB_OVERVIEW = 0;
-    private static final int TAB_APPS = 1;
-    private static final int TAB_FILES_START = 2;
-    private static final int TAB_USAGE = 5;
-    private static final int TAB_BATTERY = 6;
-    private static final int TAB_COUNT = 7;
+    private static final int TAB_MOVE_FILES = 1;
+    private static final int TAB_MOVE_APPS = 2;
+    private static final int TAB_APPS = 3;
+    private static final int TAB_FILES_START = 4;
+    private static final int TAB_USAGE = 9;
+    private static final int TAB_BATTERY = 10;
+    private static final int TAB_COUNT = 11;
     private static final int MGMT_USAGE = 0;
     private static final int MGMT_BATTERY = 1;
     private static final int CHART_MAX_BARS = 8;
 
-    private static final String[] FILE_TITLES = {"安装包文件", "视频文件", "其他大文件"};
+    private static final String[] FILE_TITLES = {"安装包文件", "视频文件", "图片文件", "音乐文件", "其他大文件"};
     private static final String[] FILE_SUBTITLES = {
             "共享存储中的 .apk、.apks 与 .xapk，按体积从大到小排列",
             "共享存储中的视频文件，按体积从大到小排列",
-            "不小于 50 MiB 的非安装包、非视频文件，按体积从大到小排列"
+            "共享存储中的图片文件（照片、截图等），按体积从大到小排列",
+            "共享存储中的音频与音乐文件，按体积从大到小排列",
+            "不小于 50 MiB、且不属于安装包 / 视频 / 图片 / 音乐的其他文件，按体积从大到小排列"
     };
-    private static final String[] FILE_UNITS = {"个安装包", "个视频", "个大文件"};
+    private static final String[] FILE_UNITS = {"个安装包", "个视频", "张图片", "个音频", "个大文件"};
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private boolean hoverGuardScheduled;
+    private final Runnable hoverGuardTask = new Runnable() {
+        @Override public void run() {
+            hoverGuardScheduled = false;
+            HoverGuard.apply(CleanerPanel.this);
+        }
+    };
     private ExecutorService executor;
+    private ExecutorService thumbExecutor;
+    private final java.util.HashMap<String, java.util.ArrayList<ImageView>> thumbWatchers = new java.util.HashMap<>();
+    private final LruCache<String, Bitmap> thumbCache = new LruCache<String, Bitmap>(24 * 1024 * 1024) {
+        @Override protected int sizeOf(String key, Bitmap value) {
+            return value == null ? 0 : value.getByteCount();
+        }
+    };
     private FrameLayout content;
     private TextView headerStatus;
     private TextView refreshButton;
     private final NavItem[] navItems = new NavItem[TAB_COUNT];
-    private final FilePage[] filePages = new FilePage[3];
+    private final FilePage[] filePages = new FilePage[5];
     private final Set<String> selectedApkPaths = new LinkedHashSet<>();
     private final Set<String> selectedVideoPaths = new LinkedHashSet<>();
+    private final Set<String> selectedImagePaths = new LinkedHashSet<>();
+    private final Set<String> selectedMusicPaths = new LinkedHashSet<>();
     private final Set<String> selectedOtherPaths = new LinkedHashSet<>();
     private int currentTab = TAB_OVERVIEW;
 
@@ -104,21 +140,39 @@ public final class CleanerPanel extends LinearLayout {
     };
     private int appSortMode = SORT_TOTAL;
     private boolean appSortAscending = false;
-    private boolean overviewShowDonut = false;
+    private static final int FILE_SORT_SIZE = 0;
+    private static final int FILE_SORT_NAME = 1;
+    private static final int FILE_SORT_TYPE = 2;
+    private int fileSortMode = FILE_SORT_SIZE;
+    private boolean fileSortAscending = false;
+    private static final int DEFAULT_QUICK_MB = 100;
+    private static final int VIEW_FOLDERS = 0;
+    private static final int VIEW_FOLDER_FILES = 1;
+    private static final int VIEW_ALL = 2;
+    private static final int NAV_GROUP_STORAGE = 0;
+    private static final int NAV_GROUP_INFO = 1;
+    private static final int NAV_GROUP_MOVE = 2;
     private boolean storageGroupExpanded = true;
     private boolean infoGroupExpanded = true;
+    private boolean moveGroupExpanded = true;
     private LinearLayout storageGroupBody;
     private LinearLayout infoGroupBody;
+    private LinearLayout moveGroupBody;
     private TextView storageGroupArrow;
     private TextView infoGroupArrow;
+    private TextView moveGroupArrow;
     private LinearLayout storageGroupHeader;
     private LinearLayout infoGroupHeader;
+    private LinearLayout moveGroupHeader;
     private static final int USAGE_PERIOD_HOUR = UsageScanner.PERIOD_HOUR;
     private static final int USAGE_PERIOD_DAY = UsageScanner.PERIOD_DAY;
+    private static final int USAGE_PERIOD_WEEK = UsageScanner.PERIOD_WEEK;
     private static final int USAGE_PERIOD_MONTH = UsageScanner.PERIOD_MONTH;
     private int usagePeriod = USAGE_PERIOD_DAY;
     /** 2-hour slot start hour (0..22, even) selected in day mode, or -1 for the whole day. */
-    private int usageSlotHour = -1;
+    /** Selected range inside the current period, in period units (hours / days / day-of-month). */
+    private int usageRangeStart = -1;
+    private int usageRangeEnd = -1;
     private boolean usageLoading = false;
     private boolean usageLoaded = false;
     private int usageGeneration = 0;
@@ -135,8 +189,23 @@ public final class CleanerPanel extends LinearLayout {
     private int listColumns = 1;
     private boolean resizeCheckPending;
     private String focusedAppPackage;
-    private final String[] focusedFilePaths = new String[3];
+    private final String[] focusedFilePaths = new String[StorageScanner.KIND_OTHER];
     private AppsUi appsUi;
+
+    // Space transfer ("空间腾挪") state.
+    private boolean moveSourcesLoading;
+    private boolean moveSourcesLoaded;
+    private int moveSourcesGeneration;
+    private ArrayList<TransferManager.MoveSource> moveSources = new ArrayList<>();
+    private final Set<String> moveSelected = new LinkedHashSet<>();
+    private boolean moveBusy;
+    private AlertDialog moveProgressDialog;
+    private String lastMissingVolumeKey = "";
+    private StorageManager moveStorageManager;
+    private StorageManager.StorageVolumeCallback moveVolumeCallback;
+    private TextView moveSelectionSummary;
+    private TextView movePrimaryAction;
+    private boolean pendingAppRefresh;
 
     private static final class NavItem {
         LinearLayout row;
@@ -145,6 +214,13 @@ public final class CleanerPanel extends LinearLayout {
         TextView badge;
         int accent;
         int count = -1;
+    }
+
+    private static final class FolderEntry {
+        String path;
+        String display;
+        int count;
+        long totalBytes;
     }
 
     private static final class FilePage {
@@ -171,6 +247,25 @@ public final class CleanerPanel extends LinearLayout {
         TextView insPath;
         TextView insNote;
         TextView insDelete;
+        FrameLayout insPreviewWrap;
+        ImageView insPreview;
+        List<FileItem> items = new ArrayList<>();
+        TextView sortSize;
+        TextView sortName;
+        TextView sortType;
+        TextView sortDir;
+        EditText quickInput;
+        TextView quickButton;
+        TextView quickHint;
+        int viewMode = VIEW_ALL;
+        String currentFolder;
+        final ArrayList<FolderEntry> folders = new ArrayList<>();
+        LinearLayout viewSwitchRow;
+        LinearLayout toolbar;
+        TextView folderBack;
+        TextView folderCrumb;
+        TextView viewFolderChip;
+        TextView viewAllChip;
     }
 
     private static final class MetricViews {
@@ -213,17 +308,55 @@ public final class CleanerPanel extends LinearLayout {
         setOrientation(VERTICAL);
         setBackgroundColor(UiKit.BG);
         executor = Executors.newFixedThreadPool(2);
+        thumbExecutor = Executors.newFixedThreadPool(2);
         host.setContentView(this);
         android.util.DisplayMetrics metrics = host.getResources().getDisplayMetrics();
         configureLayout(metrics.widthPixels, metrics.heightPixels, metrics.density);
         buildUi();
         uiBuilt = true;
+        registerMoveVolumeCallback();
         showTab(TAB_OVERVIEW);
         syncPermissionsAndScan();
     }
 
+    @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        super.onLayout(changed, l, t, r, b);
+        if (!hoverGuardScheduled) {
+            hoverGuardScheduled = true;
+            post(hoverGuardTask);
+        }
+    }
+
     public void onHostResume() {
-        if (uiBuilt && isActive()) syncPermissionsAndScan();
+        if (!uiBuilt || !isActive()) return;
+        syncPermissionsAndScan();
+        if (pendingAppRefresh && usageGranted && !appsLoading) {
+            pendingAppRefresh = false;
+            startAppsScan();
+        }
+        consumeInstallResult();
+        checkMoveReminder();
+        if (currentTab == TAB_MOVE_FILES || currentTab == TAB_MOVE_APPS) refreshVisibleUi();
+    }
+
+    private void consumeInstallResult() {
+        android.content.SharedPreferences prefs = host.getSharedPreferences(InstallResultReceiver.PREFS, Context.MODE_PRIVATE);
+        if (!prefs.contains(InstallResultReceiver.KEY_STATUS)) return;
+        int status = prefs.getInt(InstallResultReceiver.KEY_STATUS, PackageInstaller.STATUS_FAILURE);
+        String message = prefs.getString(InstallResultReceiver.KEY_MESSAGE, "");
+        prefs.edit().remove(InstallResultReceiver.KEY_STATUS).remove(InstallResultReceiver.KEY_MESSAGE).apply();
+        if (status == PackageInstaller.STATUS_SUCCESS) {
+            pendingAppRefresh = true;
+            if (usageGranted && !appsLoading) startAppsScan();
+            Toast.makeText(host, "应用已重新安装完成", Toast.LENGTH_LONG).show();
+        } else {
+            AlertDialog fail = new AlertDialog.Builder(host)
+                    .setTitle("安装未完成")
+                    .setMessage("系统未完成安装（状态码 " + status + "）。请确认允许本应用安装未知应用，或检查备份是否完整。"
+                            + (message == null || message.isEmpty() ? "" : "\n\n" + message))
+                    .setPositiveButton("知道了", null).show();
+            styleDialog(fail, true);
+        }
     }
 
     public void rebuildForHost() {
@@ -241,8 +374,16 @@ public final class CleanerPanel extends LinearLayout {
         released = true;
         uiBuilt = false;
         fileScanGeneration++;
+        moveSourcesGeneration++;
+        unregisterMoveVolumeCallback();
+        if (moveProgressDialog != null && moveProgressDialog.isShowing()) {
+            try { moveProgressDialog.dismiss(); } catch (Throwable ignored) {}
+        }
         mainHandler.removeCallbacksAndMessages(null);
         if (executor != null) executor.shutdownNow();
+        if (thumbExecutor != null) thumbExecutor.shutdownNow();
+        thumbCache.evictAll();
+        synchronized (thumbWatchers) { thumbWatchers.clear(); }
     }
 
     private boolean isActive() {
@@ -368,8 +509,25 @@ public final class CleanerPanel extends LinearLayout {
         return header;
     }
 
-    private View buildSidebar() {
+    /** Scroll containers are not clickable: keep them out of spatial hover / focus highlight. */
+    private ScrollView createScroll() {
         ScrollView scroll = new ScrollView(host);
+        scroll.setFocusable(false);
+        scroll.setFocusableInTouchMode(false);
+        scroll.setDefaultFocusHighlightEnabled(false);
+        return scroll;
+    }
+
+    private GridView createGrid() {
+        GridView grid = new GridView(host);
+        grid.setFocusable(false);
+        grid.setFocusableInTouchMode(false);
+        grid.setDefaultFocusHighlightEnabled(false);
+        return grid;
+    }
+
+    private View buildSidebar() {
+        ScrollView scroll = createScroll();
         scroll.setBackgroundColor(UiKit.SIDEBAR);
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
@@ -396,21 +554,23 @@ public final class CleanerPanel extends LinearLayout {
         deviceLp.topMargin = UiKit.dp(host, 2);
         side.addView(device, deviceLp);
 
-        int[] accents = {UiKit.ACCENT, UiKit.BLUE, UiKit.ORANGE, UiKit.PURPLE, UiKit.RED, UiKit.GOLD, UiKit.ORANGE};
-        String[] labels = {"存储总览", "应用占用", "安装包", "视频文件", "其他大文件", "使用时长", "耗电统计"};
+        int[] accents = {UiKit.ACCENT, UiKit.BATTERY, UiKit.BATTERY, UiKit.BLUE, UiKit.ORANGE, UiKit.PURPLE, UiKit.IMAGE, UiKit.MUSIC, UiKit.RED, UiKit.GOLD, UiKit.ORANGE};
+        String[] labels = {"存储总览", "文件搬家", "应用备份", "应用占用", "安装包", "视频文件", "图片文件", "音乐文件", "其他大文件", "使用时长", "耗电统计"};
 
         // Group 1: storage management (default expanded).
-        storageGroupHeader = buildNavGroupHeader("存储管理", UiKit.ACCENT, false);
+        int[] storageTabs = {TAB_OVERVIEW, TAB_APPS, TAB_FILES_START, TAB_FILES_START + 1, TAB_FILES_START + 2, TAB_FILES_START + 3, TAB_FILES_START + 4};
+        storageGroupHeader = buildNavGroupHeader("存储管理", UiKit.ACCENT, NAV_GROUP_STORAGE);
         side.addView(storageGroupHeader, margins(matchWrap(), 0, compactChrome ? 9 : 12, 0, 0));
         storageGroupBody = new LinearLayout(host);
         storageGroupBody.setOrientation(LinearLayout.VERTICAL);
         side.addView(storageGroupBody, matchWrap());
-        for (int i = TAB_OVERVIEW; i < TAB_USAGE; i++) {
-            storageGroupBody.addView(buildNavRow(i, labels[i], accents[i]), navRowParams(i == TAB_OVERVIEW, 0));
+        for (int k = 0; k < storageTabs.length; k++) {
+            int i = storageTabs[k];
+            storageGroupBody.addView(buildNavRow(i, labels[i], accents[i]), navRowParams(k == 0, 0));
         }
 
         // Group 2: information lookup (default expanded).
-        infoGroupHeader = buildNavGroupHeader("信息查看", UiKit.ORANGE, true);
+        infoGroupHeader = buildNavGroupHeader("信息查看", UiKit.ORANGE, NAV_GROUP_INFO);
         side.addView(infoGroupHeader, margins(matchWrap(), 0, compactChrome ? 6 : 8, 0, 0));
         infoGroupBody = new LinearLayout(host);
         infoGroupBody.setOrientation(LinearLayout.VERTICAL);
@@ -418,6 +578,15 @@ public final class CleanerPanel extends LinearLayout {
         for (int i = TAB_USAGE; i < TAB_COUNT; i++) {
             infoGroupBody.addView(buildNavRow(i, labels[i], accents[i]), navRowParams(i == TAB_USAGE, 0));
         }
+
+        // Group 3: space transfer (default expanded).
+        moveGroupHeader = buildNavGroupHeader("空间腾挪", UiKit.BATTERY, NAV_GROUP_MOVE);
+        side.addView(moveGroupHeader, margins(matchWrap(), 0, compactChrome ? 6 : 8, 0, 0));
+        moveGroupBody = new LinearLayout(host);
+        moveGroupBody.setOrientation(LinearLayout.VERTICAL);
+        side.addView(moveGroupBody, matchWrap());
+        moveGroupBody.addView(buildNavRow(TAB_MOVE_FILES, labels[TAB_MOVE_FILES], accents[TAB_MOVE_FILES]), navRowParams(true, 0));
+        moveGroupBody.addView(buildNavRow(TAB_MOVE_APPS, labels[TAB_MOVE_APPS], accents[TAB_MOVE_APPS]), navRowParams(false, 0));
         applyNavGroupState();
 
         TextView version = UiKit.text(host, APP_VERSION + "  ·  PICO Spatial", 11, UiKit.MUTED, false);
@@ -429,27 +598,31 @@ public final class CleanerPanel extends LinearLayout {
         return scroll;
     }
 
-    private LinearLayout buildNavGroupHeader(final String title, int accent, final boolean infoGroup) {
+    private LinearLayout buildNavGroupHeader(final String title, int accent, final int group) {
         final LinearLayout row = UiKit.row(host);
-        row.setMinimumHeight(UiKit.dp(host, compactChrome ? 46 : 48));
-        row.setPadding(UiKit.dp(host, 8), UiKit.dp(host, compactChrome ? 5 : 6), UiKit.dp(host, 8), UiKit.dp(host, compactChrome ? 5 : 6));
-        row.setBackground(UiKit.ripple(UiKit.alpha(accent, 18), 12, host));
+        row.setMinimumHeight(UiKit.dp(host, compactChrome ? 52 : 54));
+        row.setPadding(UiKit.dp(host, 10), UiKit.dp(host, compactChrome ? 6 : 7), UiKit.dp(host, 10), UiKit.dp(host, compactChrome ? 6 : 7));
+        row.setBackground(UiKit.ripple(UiKit.alpha(accent, 38), 14, host));
         row.setClickable(true);
         row.setFocusable(true);
-        TextView arrow = UiKit.medium(host, "▾", compactChrome ? 15 : 16, accent);
+        TextView arrow = UiKit.medium(host, "▾", compactChrome ? 18 : 19, accent);
         arrow.setGravity(Gravity.CENTER);
-        row.addView(arrow, new LinearLayout.LayoutParams(UiKit.dp(host, 22), UiKit.dp(host, 24)));
-        TextView label = UiKit.medium(host, title, compactChrome ? 14 : 14.5f, UiKit.TEXT);
-        label.setLetterSpacing(0.04f);
+        row.addView(arrow, new LinearLayout.LayoutParams(UiKit.dp(host, 24), UiKit.dp(host, 28)));
+        TextView label = UiKit.text(host, title, compactChrome ? 17.5f : 18.5f, UiKit.TEXT, true);
+        label.setLetterSpacing(0.05f);
         row.addView(label, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 4, 0, 0, 0));
-        if (infoGroup) {
+        if (group == NAV_GROUP_INFO) {
             infoGroupArrow = arrow;
+        } else if (group == NAV_GROUP_MOVE) {
+            moveGroupArrow = arrow;
         } else {
             storageGroupArrow = arrow;
         }
+        row.setContentDescription(title);
         row.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View view) {
-                if (infoGroup) infoGroupExpanded = !infoGroupExpanded;
+                if (group == NAV_GROUP_INFO) infoGroupExpanded = !infoGroupExpanded;
+                else if (group == NAV_GROUP_MOVE) moveGroupExpanded = !moveGroupExpanded;
                 else storageGroupExpanded = !storageGroupExpanded;
                 applyNavGroupState();
             }
@@ -470,7 +643,7 @@ public final class CleanerPanel extends LinearLayout {
         LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(UiKit.dp(host, 5), UiKit.dp(host, 22));
         dotLp.rightMargin = UiKit.dp(host, 10);
         row.addView(dot, dotLp);
-        TextView label = UiKit.medium(host, labelText, compactChrome ? 15.5f : 16f, UiKit.SECONDARY);
+        TextView label = UiKit.medium(host, labelText, compactChrome ? 15f : 15.5f, UiKit.SECONDARY);
         row.addView(label, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         TextView badge = UiKit.medium(host, "", 13f, item.accent);
         badge.setGravity(Gravity.CENTER);
@@ -501,17 +674,26 @@ public final class CleanerPanel extends LinearLayout {
         if (infoGroupBody != null) {
             infoGroupBody.setVisibility(infoGroupExpanded ? View.VISIBLE : View.GONE);
         }
+        if (moveGroupBody != null) {
+            moveGroupBody.setVisibility(moveGroupExpanded ? View.VISIBLE : View.GONE);
+        }
         if (storageGroupArrow != null) {
             storageGroupArrow.setText(storageGroupExpanded ? "▾" : "▸");
         }
         if (infoGroupArrow != null) {
             infoGroupArrow.setText(infoGroupExpanded ? "▾" : "▸");
         }
+        if (moveGroupArrow != null) {
+            moveGroupArrow.setText(moveGroupExpanded ? "▾" : "▸");
+        }
         if (storageGroupHeader != null) {
             storageGroupHeader.setContentDescription("存储管理，" + (storageGroupExpanded ? "已展开，点击收起" : "已收起，点击展开"));
         }
         if (infoGroupHeader != null) {
             infoGroupHeader.setContentDescription("信息查看，" + (infoGroupExpanded ? "已展开，点击收起" : "已收起，点击展开"));
+        }
+        if (moveGroupHeader != null) {
+            moveGroupHeader.setContentDescription("空间腾挪，" + (moveGroupExpanded ? "已展开，点击收起" : "已收起，点击展开"));
         }
     }
 
@@ -520,11 +702,16 @@ public final class CleanerPanel extends LinearLayout {
         if (index != TAB_APPS) appsUi = null;
         if ((index == TAB_USAGE || index == TAB_BATTERY) && usageGranted
                 && usageSnapshot == null && !usageLoading) {
-            startUsageScan(usagePeriod, usageSlotHour);
+            startUsageScan(usagePeriod, usageRangeStart, usageRangeEnd);
         }
         if (index >= TAB_USAGE) {
             if (!infoGroupExpanded) {
                 infoGroupExpanded = true;
+                applyNavGroupState();
+            }
+        } else if (index == TAB_MOVE_FILES || index == TAB_MOVE_APPS) {
+            if (!moveGroupExpanded) {
+                moveGroupExpanded = true;
                 applyNavGroupState();
             }
         } else if (!storageGroupExpanded) {
@@ -533,6 +720,7 @@ public final class CleanerPanel extends LinearLayout {
         }
         View page;
         if (index == TAB_OVERVIEW) page = createOverviewPage();
+        else if (index == TAB_MOVE_FILES || index == TAB_MOVE_APPS) page = createMovePage();
         else if (index == TAB_APPS) page = createAppsPage();
         else if (index == TAB_USAGE) page = createInfoPage(MGMT_USAGE);
         else if (index == TAB_BATTERY) page = createInfoPage(MGMT_BATTERY);
@@ -566,9 +754,21 @@ public final class CleanerPanel extends LinearLayout {
     private void updateNavCounts() {
         if (navItems[TAB_APPS] == null) return;
         navItems[TAB_APPS].count = usageGranted && appsLoaded ? countVisibleApps() : -1;
-        for (int k = 0; k < 3; k++) {
+        for (int k = 0; k < 5; k++) {
             NavItem item = navItems[TAB_FILES_START + k];
             if (item != null) item.count = allFilesGranted && scanResult != null ? scanResult.listFor(k + 1).size() : -1;
+        }
+        int fileRecords = 0;
+        int appRecords = 0;
+        for (TransferManager.TransferRecord rec : TransferManager.loadRecords(host)) {
+            if (rec.isApp()) appRecords++;
+            else fileRecords++;
+        }
+        if (navItems[TAB_MOVE_FILES] != null) {
+            navItems[TAB_MOVE_FILES].count = fileRecords > 0 ? fileRecords : -1;
+        }
+        if (navItems[TAB_MOVE_APPS] != null) {
+            navItems[TAB_MOVE_APPS].count = appRecords > 0 ? appRecords : -1;
         }
         updateNavStyles();
     }
@@ -590,11 +790,13 @@ public final class CleanerPanel extends LinearLayout {
         if (scanResult == null) return 0;
         return scanResult.totalBytes(StorageScanner.KIND_APK)
                 + scanResult.totalBytes(StorageScanner.KIND_VIDEO)
+                + scanResult.totalBytes(StorageScanner.KIND_IMAGE)
+                + scanResult.totalBytes(StorageScanner.KIND_MUSIC)
                 + scanResult.totalBytes(StorageScanner.KIND_OTHER);
     }
 
     private boolean isBusy() {
-        return appsLoading || scanningFiles || usageLoading;
+        return appsLoading || scanningFiles || usageLoading || moveBusy;
     }
 
     private void updateHeader() {
@@ -626,11 +828,11 @@ public final class CleanerPanel extends LinearLayout {
 
         LinearLayout words = new LinearLayout(host);
         words.setOrientation(LinearLayout.VERTICAL);
-        TextView title = UiKit.medium(host, filesPermission ? "开启文件访问，扫描安装包与视频" : "开启使用情况访问权限", 17, accent);
+        TextView title = UiKit.medium(host, filesPermission ? "开启文件访问，扫描安装包与媒体文件" : "开启使用情况访问权限", 17, accent);
         words.addView(title);
         TextView description = UiKit.text(host,
                 filesPermission
-                        ? "用于查看共享存储中的安装包、视频和大文件；删除前会再次确认。"
+                        ? "用于查看共享存储中的安装包、视频、图片、音乐和大文件；删除前会再次确认。"
                         : "用于读取应用占用、使用时长与耗电信息；扫描与统计都在本机完成。",
                 14.5f, UiKit.TEXT, false);
         description.setAlpha(0.78f);
@@ -658,7 +860,7 @@ public final class CleanerPanel extends LinearLayout {
     }
 
     private View createOverviewPage() {
-        ScrollView scroll = new ScrollView(host);
+        ScrollView scroll = createScroll();
         scroll.setBackgroundColor(UiKit.BG);
         scroll.setFillViewport(true);
         scroll.setClipToPadding(false);
@@ -703,10 +905,20 @@ public final class CleanerPanel extends LinearLayout {
         View cardVideo = metricCard("视频文件", fileValue(StorageScanner.KIND_VIDEO), fileDetail(StorageScanner.KIND_VIDEO), "影", UiKit.PURPLE, UiKit.PURPLE_BG,
                 new Runnable() { @Override public void run() { showTab(TAB_FILES_START + 1); } });
         rowFiles.addView(cardVideo, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1), 0, 0, 8, 0));
-        View cardOther = metricCard("其他大文件", fileValue(StorageScanner.KIND_OTHER), fileDetail(StorageScanner.KIND_OTHER), "大", UiKit.RED, UiKit.RED_BG,
+        View cardImage = metricCard("图片文件", fileValue(StorageScanner.KIND_IMAGE), fileDetail(StorageScanner.KIND_IMAGE), "图", UiKit.IMAGE, UiKit.IMAGE_BG,
                 new Runnable() { @Override public void run() { showTab(TAB_FILES_START + 2); } });
-        rowFiles.addView(cardOther, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1), 8, 0, 0, 0));
+        rowFiles.addView(cardImage, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1), 8, 0, 0, 0));
         column.addView(rowFiles, margins(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT), 0, 12, 0, 0));
+
+        LinearLayout rowMedia = UiKit.row(host);
+        View cardMusic = metricCard("音乐文件", fileValue(StorageScanner.KIND_MUSIC), fileDetail(StorageScanner.KIND_MUSIC), "乐", UiKit.MUSIC, UiKit.MUSIC_BG,
+                new Runnable() { @Override public void run() { showTab(TAB_FILES_START + 3); } });
+        rowMedia.addView(cardMusic, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1), 0, 0, 8, 0));
+        View cardOther = metricCard("其他大文件", fileValue(StorageScanner.KIND_OTHER), fileDetail(StorageScanner.KIND_OTHER), "大", UiKit.RED, UiKit.RED_BG,
+                new Runnable() { @Override public void run() { showTab(TAB_FILES_START + 4); } });
+        rowMedia.addView(cardOther, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1), 8, 0, 0, 0));
+        column.addView(rowMedia, margins(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT), 0, 12, 0, 0));
 
         LinearLayout section = UiKit.row(host);
@@ -734,7 +946,7 @@ public final class CleanerPanel extends LinearLayout {
         }
 
         TextView note = UiKit.text(host,
-                "统计口径：应用来自系统 StorageStats；文件来自共享存储扫描，不含 Android/data 与 Android/obb。构成条/环形图以系统已用空间为总量，未识别部分保留为灰色；各项数值以卡片和对应栏目为准。",
+                "统计口径：应用来自系统 StorageStats；文件来自共享存储扫描，不含 Android/data 与 Android/obb。构成环形图与右侧横条以系统已用空间为总量，未识别部分保留为灰色；各项数值以卡片和对应栏目为准。",
                 12.5f, UiKit.MUTED, false);
         note.setLineSpacing(0, 1.22f);
         column.addView(note, margins(matchWrap(), 2, 20, 2, 0));
@@ -796,85 +1008,50 @@ public final class CleanerPanel extends LinearLayout {
         card.addView(top);
 
         final int remainderColor = Color.rgb(75, 101, 125);
-        final int[] segmentColors = {UiKit.BLUE, UiKit.ORANGE, UiKit.PURPLE, UiKit.RED, remainderColor};
+        final int[] segmentColors = {UiKit.BLUE, UiKit.ORANGE, UiKit.PURPLE, UiKit.IMAGE, UiKit.MUSIC, UiKit.RED, remainderColor};
         final long[] raw = {
                 appsLoaded ? sumApps(allApps) : 0,
                 scannedBytes(StorageScanner.KIND_APK),
                 scannedBytes(StorageScanner.KIND_VIDEO),
+                scannedBytes(StorageScanner.KIND_IMAGE),
+                scannedBytes(StorageScanner.KIND_MUSIC),
                 scannedBytes(StorageScanner.KIND_OTHER)
         };
         long known = 0;
         for (long part : raw) known = saturatedAdd(known, part);
         double scale = known > used && known > 0 ? (double) used / known : 1d;
-        long[] plotted = new long[5];
+        long[] plotted = new long[7];
         long coloredTotal = 0;
         for (int i = 0; i < raw.length; i++) {
             plotted[i] = scale == 1d ? raw[i] : (long) Math.floor(raw[i] * scale);
             coloredTotal = saturatedAdd(coloredTotal, plotted[i]);
             if (coloredTotal >= used) { coloredTotal = used; }
         }
-        plotted[4] = Math.max(0, used - coloredTotal);
-        if (overviewShowDonut) {
-            LinearLayout donutRow = UiKit.row(host);
-            StorageDonutView donut = new StorageDonutView(host);
-            donut.setData(used, plotted, segmentColors);
-            donut.setContentDescription(overviewDescription(used, plotted));
-            int donutSize = UiKit.dp(host, compactChrome ? 168 : 190);
-            donutRow.addView(donut, new LinearLayout.LayoutParams(donutSize, donutSize));
-            donutRow.addView(buildDonutLegend(plotted, used, segmentColors),
-                    margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 22, 0, 0, 0));
-            card.addView(donutRow, margins(matchWrap(), 0, 16, 0, 0));
-        } else {
-            StorageOverviewBar bar = new StorageOverviewBar(host);
-            bar.setData(total, used, plotted, segmentColors);
-            bar.setContentDescription(overviewDescription(used, plotted));
-            card.addView(bar, margins(new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, UiKit.dp(host, 26)), 0, 18, 0, 0));
-            card.addView(buildStorageLegend(plotted, used, segmentColors), margins(matchWrap(), 0, 14, 0, 0));
-        }
+        plotted[6] = Math.max(0, used - coloredTotal);
+        LinearLayout donutRow = UiKit.row(host);
+        StorageDonutView donut = new StorageDonutView(host);
+        donut.setData(used, plotted, segmentColors);
+        donut.setContentDescription(overviewDescription(used, plotted));
+        int donutSize = UiKit.dp(host, compactChrome ? 168 : 190);
+        donutRow.addView(donut, new LinearLayout.LayoutParams(donutSize, donutSize));
+        donutRow.addView(buildDonutLegend(plotted, used, segmentColors),
+                margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 22, 0, 0, 0));
+        card.addView(donutRow, margins(matchWrap(), 0, 16, 0, 0));
 
         LinearLayout footer = UiKit.row(host);
-        footer.addView(UiKit.text(host, "已用 = 总容量 − 当前可用 · 灰色为未细分", 13f, UiKit.MUTED, false),
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        footer.addView(UiKit.text(host, "已用 = 总容量 − 当前可用 · 横条按系统已用空间占比绘制 · 灰色为未细分", 13f, UiKit.MUTED, false),
                 new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        TextView barToggle = chartToggleButton("构成条", !overviewShowDonut);
-        barToggle.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View view) {
-                if (overviewShowDonut) {
-                    overviewShowDonut = false;
-                    showTab(TAB_OVERVIEW);
-                }
-            }
-        });
-        footer.addView(barToggle);
-        TextView donutToggle = chartToggleButton("环形图", overviewShowDonut);
-        donutToggle.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View view) {
-                if (!overviewShowDonut) {
-                    overviewShowDonut = true;
-                    showTab(TAB_OVERVIEW);
-                }
-            }
-        });
-        footer.addView(donutToggle, margins(wrapWrap(), 6, 0, 0, 0));
-        card.addView(footer, margins(matchWrap(), 0, 10, 0, 0));
+        card.addView(footer, margins(matchWrap(), 0, 12, 0, 0));
         return card;
     }
 
-    private TextView chartToggleButton(String text, boolean selected) {
-        TextView button = UiKit.outlineButton(host, text,
-                selected ? UiKit.ACCENT : UiKit.SECONDARY,
-                selected ? UiKit.alpha(UiKit.ACCENT, 190) : UiKit.STROKE);
-        if (selected) button.setBackground(UiKit.ripple(UiKit.alpha(UiKit.ACCENT, 36), 12, host));
-        button.setTextSize(14.5f);
-        button.setMinHeight(UiKit.dp(host, 44));
-        button.setMinWidth(UiKit.dp(host, 82));
-        button.setPadding(UiKit.dp(host, 14), UiKit.dp(host, 8), UiKit.dp(host, 14), UiKit.dp(host, 8));
-        button.setContentDescription(text + (selected ? "，当前显示" : "，点击切换"));
-        return button;
-    }
-
     private View buildDonutLegend(long[] parts, long used, int[] colors) {
-        String[] labels = {"应用", "安装包", "视频", "其他大文件", "未细分"};
+        String[] labels = {"应用", "安装包", "视频", "图片", "音乐", "其他", "未细分"};
+        int remainderIndex = labels.length - 1;
+        float textSize = compactChrome ? 13.5f : 14.5f;
+        int nameWidth = UiKit.dp(host, compactChrome ? 46 : 52);
+        int shareWidth = UiKit.dp(host, compactChrome ? 44 : 50);
         LinearLayout column = new LinearLayout(host);
         column.setOrientation(LinearLayout.VERTICAL);
         for (int i = 0; i < labels.length; i++) {
@@ -882,15 +1059,21 @@ public final class CleanerPanel extends LinearLayout {
             View dot = new View(host);
             dot.setBackground(UiKit.rounded(colors[i], 5, host));
             row.addView(dot, new LinearLayout.LayoutParams(UiKit.dp(host, 13), UiKit.dp(host, 13)));
-            TextView name = UiKit.medium(host, labels[i], compactChrome ? 14f : 15f,
-                    i == 4 ? UiKit.SECONDARY : UiKit.TEXT);
-            row.addView(name, margins(wrapWrap(), 10, 0, 0, 0));
-            View spacer = new View(host);
-            row.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1));
-            TextView share = UiKit.medium(host, overviewShare(parts[i], used), compactChrome ? 14f : 15f,
-                    i == 4 ? UiKit.SECONDARY : colors[i]);
-            row.addView(share);
-            column.addView(row, margins(matchWrap(), 0, i == 0 ? 0 : (compactChrome ? 8 : 10), 0, 0));
+            TextView name = UiKit.medium(host, labels[i], textSize,
+                    i == remainderIndex ? UiKit.SECONDARY : UiKit.TEXT);
+            name.setMaxLines(1);
+            row.addView(name, margins(new LinearLayout.LayoutParams(nameWidth, LinearLayout.LayoutParams.WRAP_CONTENT), 9, 0, 0, 0));
+            double share = used > 0 && parts[i] > 0 ? (double) parts[i] / (double) used : 0d;
+            ProportionBarView bar = new ProportionBarView(host);
+            bar.setShare(share, colors[i]);
+            row.addView(bar, margins(new LinearLayout.LayoutParams(0, UiKit.dp(host, 12), 1), 10, 0, 0, 0));
+            bar.setContentDescription(labels[i] + "占比 " + overviewShare(parts[i], used));
+            TextView shareView = UiKit.medium(host, overviewShare(parts[i], used), textSize,
+                    i == remainderIndex ? UiKit.SECONDARY : colors[i]);
+            shareView.setGravity(Gravity.END);
+            shareView.setMaxLines(1);
+            row.addView(shareView, margins(new LinearLayout.LayoutParams(shareWidth, LinearLayout.LayoutParams.WRAP_CONTENT), 10, 0, 0, 0));
+            column.addView(row, margins(matchWrap(), 0, i == 0 ? 0 : (compactChrome ? 6 : 8), 0, 0));
         }
         return column;
     }
@@ -923,6 +1106,8 @@ public final class CleanerPanel extends LinearLayout {
         int count = scanResult.listFor(kind).size();
         if (kind == StorageScanner.KIND_APK) return count + " 个安装包 / 安装包集合";
         if (kind == StorageScanner.KIND_VIDEO) return count + " 个视频文件";
+        if (kind == StorageScanner.KIND_IMAGE) return count + " 张图片";
+        if (kind == StorageScanner.KIND_MUSIC) return count + " 个音频文件";
         return count + " 个文件 · 均为 ≥50 MiB";
     }
 
@@ -943,30 +1128,13 @@ public final class CleanerPanel extends LinearLayout {
     }
 
     private String overviewDescription(long used, long[] parts) {
-        String[] names = {"应用占用", "安装包", "视频", "其他大文件", "未细分"};
+        String[] names = {"应用占用", "安装包", "视频", "图片", "音乐", "其他大文件", "未细分"};
         StringBuilder msg = new StringBuilder("已用空间构成：");
         for (int i = 0; i < names.length; i++) {
             if (i > 0) msg.append("；");
             msg.append(names[i]).append(" ").append(overviewShare(parts[i], used));
         }
         return msg.append("。点按下方占用卡片进入对应栏目。").toString();
-    }
-
-    private View buildStorageLegend(long[] parts, long used, int[] colors) {
-        String[] labels = {"应用", "安装包", "视频", "其他", "未细分"};
-        LinearLayout legend = UiKit.row(host);
-        for (int i = 0; i < labels.length; i++) {
-            LinearLayout item = UiKit.row(host);
-            View dot = new View(host);
-            dot.setBackground(UiKit.rounded(colors[i], 5, host));
-            item.addView(dot, new LinearLayout.LayoutParams(UiKit.dp(host, 12), UiKit.dp(host, 12)));
-            TextView name = UiKit.medium(host, labels[i], compactChrome ? 12.5f : 13.5f, i == 4 ? UiKit.SECONDARY : UiKit.TEXT);
-            item.addView(name, margins(wrapWrap(), 7, 0, 0, 0));
-            TextView share = UiKit.medium(host, overviewShare(parts[i], used), compactChrome ? 12.5f : 13.5f, i == 4 ? UiKit.SECONDARY : colors[i]);
-            item.addView(share, margins(wrapWrap(), 5, 0, 0, 0));
-            legend.addView(item, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        }
-        return legend;
     }
 
     private View metricCard(String label, String value, String detail, String glyph, int accent, int glyphBg, final Runnable action) {
@@ -1026,10 +1194,10 @@ public final class CleanerPanel extends LinearLayout {
             }
         }
         if (scanResult != null) {
-            int[] kinds = {StorageScanner.KIND_APK, StorageScanner.KIND_VIDEO, StorageScanner.KIND_OTHER};
-            String[] glyphs = {"包", "影", "大"};
-            int[] accents = {UiKit.ORANGE, UiKit.PURPLE, UiKit.RED};
-            int[] backgrounds = {UiKit.ORANGE_BG, UiKit.PURPLE_BG, UiKit.RED_BG};
+            int[] kinds = {StorageScanner.KIND_APK, StorageScanner.KIND_VIDEO, StorageScanner.KIND_IMAGE, StorageScanner.KIND_MUSIC, StorageScanner.KIND_OTHER};
+            String[] glyphs = {"包", "影", "图", "乐", "大"};
+            int[] accents = {UiKit.ORANGE, UiKit.PURPLE, UiKit.IMAGE, UiKit.MUSIC, UiKit.RED};
+            int[] backgrounds = {UiKit.ORANGE_BG, UiKit.PURPLE_BG, UiKit.IMAGE_BG, UiKit.MUSIC_BG, UiKit.RED_BG};
             for (int i = 0; i < kinds.length; i++) {
                 final int kind = kinds[i];
                 List<FileItem> list = scanResult.listFor(kind);
@@ -1038,8 +1206,7 @@ public final class CleanerPanel extends LinearLayout {
                     final FileItem item = list.get(j);
                     RankEntry e = new RankEntry();
                     e.name = item.name;
-                    e.detail = (kind == StorageScanner.KIND_APK ? "安装包" : kind == StorageScanner.KIND_VIDEO ? "视频" : "其他大文件")
-                            + " · " + shortenPath(item.parent);
+                    e.detail = fileTypeName(kind) + " · " + shortenPath(item.parent);
                     e.glyph = glyphs[i];
                     e.size = item.size;
                     e.accent = accents[i];
@@ -1054,6 +1221,83 @@ public final class CleanerPanel extends LinearLayout {
         });
         while (all.size() > 6) all.remove(all.size() - 1);
         return all;
+    }
+
+    /** Loads a downscaled preview for an image file into [view]; falls back to hiding on failure. */
+    private void bindThumb(final ImageView view, final String path) {
+        if (view == null || path == null) return;
+        view.setTag(path);
+        Bitmap cached = thumbCache.get(path);
+        if (cached != null) {
+            view.setImageBitmap(cached);
+            view.setVisibility(View.VISIBLE);
+            return;
+        }
+        view.setImageDrawable(null);
+        view.setVisibility(View.VISIBLE);
+        if (thumbExecutor == null) {
+            view.setVisibility(View.GONE);
+            return;
+        }
+        final ArrayList<ImageView> waiters;
+        synchronized (thumbWatchers) {
+            ArrayList<ImageView> inFlight = thumbWatchers.get(path);
+            if (inFlight != null) {
+                inFlight.add(view);
+                return;
+            }
+            waiters = new ArrayList<>();
+            waiters.add(view);
+            thumbWatchers.put(path, waiters);
+        }
+        try {
+            thumbExecutor.execute(new Runnable() {
+                @Override public void run() {
+                    final Bitmap bmp = decodeThumb(path, 240);
+                    if (bmp != null) thumbCache.put(path, bmp);
+                    synchronized (thumbWatchers) { thumbWatchers.remove(path); }
+                    mainHandler.post(new Runnable() {
+                        @Override public void run() {
+                            if (!isActive()) return;
+                            for (ImageView target : waiters) {
+                                if (target == null) continue;
+                                Object tag = target.getTag();
+                                if (tag instanceof String && tag.equals(path)) {
+                                    if (bmp != null) {
+                                        target.setImageBitmap(bmp);
+                                        target.setVisibility(View.VISIBLE);
+                                    } else {
+                                        target.setVisibility(View.GONE);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        } catch (Throwable ignored) {
+            synchronized (thumbWatchers) { thumbWatchers.remove(path); }
+            view.setVisibility(View.GONE);
+        }
+    }
+
+    private static Bitmap decodeThumb(String path, int reqPx) {
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, bounds);
+            int width = bounds.outWidth;
+            int height = bounds.outHeight;
+            if (width <= 0 || height <= 0) return null;
+            int sample = 1;
+            while (width / (sample * 2) >= reqPx && height / (sample * 2) >= reqPx) sample *= 2;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            opts.inPreferredConfig = Bitmap.Config.RGB_565;
+            return BitmapFactory.decodeFile(path, opts);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private String shortenPath(String path) {
@@ -1202,7 +1446,7 @@ public final class CleanerPanel extends LinearLayout {
         filterRow.addView(directionButton, margins(wrapWrap(), 8, 0, 0, 0));
         left.addView(filterRow);
 
-        GridView grid = new GridView(host);
+        GridView grid = createGrid();
         grid.setNumColumns(listColumns);
         grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
         grid.setColumnWidth(1);
@@ -1251,7 +1495,7 @@ public final class CleanerPanel extends LinearLayout {
     }
 
     private View buildAppsInspector() {
-        ScrollView scroll = new ScrollView(host);
+        ScrollView scroll = createScroll();
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -1680,8 +1924,8 @@ public final class CleanerPanel extends LinearLayout {
         headingWords.setOrientation(LinearLayout.VERTICAL);
         headingWords.addView(UiKit.text(host, battery ? "耗电统计" : "使用时长", compactChrome ? 22 : 24, UiKit.TEXT, true));
         headingWords.addView(UiKit.text(host,
-                        battery ? "按前台使用时长估算各应用耗电，支持按小时 / 日 / 月查看"
-                                : "查看各应用前台使用时长与占比，支持按小时 / 日 / 月查看",
+                        battery ? "按各应用前台时长估算耗电，支持按小时 / 日 / 周 / 月查看"
+                                : "查看系统使用时间与各应用时长占比，支持按小时 / 日 / 周 / 月查看",
                         compactChrome ? 12.5f : 13.5f, UiKit.SECONDARY, false),
                 margins(wrapWrap(), 0, 3, 0, 0));
         heading.addView(headingWords, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
@@ -1691,7 +1935,7 @@ public final class CleanerPanel extends LinearLayout {
         root.addView(heading);
 
         LinearLayout body = battery ? buildBatteryBody() : buildUsageBody();
-        ScrollView scroll = new ScrollView(host);
+        ScrollView scroll = createScroll();
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setClipToPadding(false);
@@ -1727,17 +1971,16 @@ public final class CleanerPanel extends LinearLayout {
         }
 
         ArrayList<UsageScanner.UsageEntry> visible = filterUsageEntries(usageSnapshot);
-        long totalMs = 0L;
-        for (UsageScanner.UsageEntry entry : visible) totalMs = saturatedAdd(totalMs, entry.foregroundMs);
+        long systemUsageMs = usageSnapshot.systemUsageMs;
 
-        root.addView(usageSummaryCard("前台使用总时长", UsageScanner.formatDuration(totalMs),
-                        visible.size() + " 个应用 · " + (usageSnapshot.rangeLabel == null ? "" : usageSnapshot.rangeLabel), UiKit.GOLD),
+        root.addView(usageSummaryCard("系统使用时间", UsageScanner.formatDuration(systemUsageMs),
+                        visible.size() + " 个应用 · " + (usageSnapshot.rangeLabel == null ? "" : usageSnapshot.rangeLabel), UiKit.ACCENT),
                 margins(matchWrap(), 0, 14, 0, 0));
 
         HashMap<String, AppStat> appMap = new HashMap<>();
         for (AppStat stat : allApps) appMap.put(stat.packageName, stat);
         if (!visible.isEmpty()) {
-            root.addView(usageBarChartCard(visible, appMap, false), margins(matchWrap(), 0, 12, 0, 0));
+            root.addView(usageBarChartCard(visible, appMap, false, systemUsageMs), margins(matchWrap(), 0, 12, 0, 0));
         }
 
         LinearLayout filterRow = UiKit.row(host);
@@ -1751,10 +1994,10 @@ public final class CleanerPanel extends LinearLayout {
         root.addView(filterRow, margins(matchWrap(), 0, 4, 0, 0));
 
         if (visible.isEmpty()) {
-            boolean daySlot = usageSnapshot != null && usageSnapshot.slotHour >= 0;
-            root.addView(stateCard(daySlot ? "该时段暂无使用记录" : "该周期暂无使用记录",
-                            daySlot ? "所选 2 小时时段内没有前台活动；可切换其他时段或选择“全天”查看。"
-                                    : "系统按小时 / 日 / 月记录前台活动；切换周期或稍后刷新再查看。"),
+            boolean subRange = isPartialSnapshot(usageSnapshot);
+            root.addView(stateCard(subRange ? "该时段暂无使用记录" : "该周期暂无使用记录",
+                            subRange ? "所选时间范围内没有前台活动；可拖动上方滑块调整时间范围，或把两端拉到最外侧查看全部。"
+                                    : "系统按小时 / 日 / 周 / 月记录前台活动；切换周期或稍后刷新再查看。"),
                     margins(matchWrap(), 0, 14, 0, 0));
             root.addView(UiKit.text(host, usageFootnote(), 12.5f, UiKit.MUTED, false), margins(matchWrap(), 2, 10, 2, 12));
             return root;
@@ -1765,7 +2008,7 @@ public final class CleanerPanel extends LinearLayout {
         for (UsageScanner.UsageEntry entry : visible) {
             AppStat stat = appMap.get(entry.packageName);
             if (stat == null) continue;
-            list.addView(buildUsageRow(entry, stat, totalMs), margins(matchWrap(), 0, 0, 0, 9));
+            list.addView(buildUsageRow(entry, stat, systemUsageMs), margins(matchWrap(), 0, 0, 0, 9));
         }
         root.addView(list, margins(matchWrap(), 0, 8, 0, 0));
         root.addView(UiKit.text(host, usageFootnote(), 12.5f, UiKit.MUTED, false), margins(matchWrap(), 2, 8, 2, 12));
@@ -1807,26 +2050,24 @@ public final class CleanerPanel extends LinearLayout {
                 return a.packageName.compareToIgnoreCase(b.packageName);
             }
         });
-        long totalMs = 0L;
         double totalEstimated = 0d;
         for (UsageScanner.UsageEntry entry : visible) {
-            totalMs = saturatedAdd(totalMs, entry.foregroundMs);
             totalEstimated += entry.estimatedMah;
         }
 
         LinearLayout summary = UiKit.row(host);
         summary.addView(usageSummaryCard("估算总耗电", "≈ " + UsageScanner.formatMah(totalEstimated),
-                        visible.size() + " 个应用 · 按前台时长折算", UiKit.ORANGE),
+                        visible.size() + " 个应用 · 各应用时长分别折算", UiKit.ORANGE),
                 margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1), 0, 0, 8, 0));
-        summary.addView(usageSummaryCard("前台使用总时长", UsageScanner.formatDuration(totalMs),
-                        "折算基准 350 mAh / 小时", UiKit.GOLD),
+        summary.addView(usageSummaryCard("系统使用时间", UsageScanner.formatDuration(usageSnapshot.systemUsageMs),
+                        "多应用同时使用只计一次", UiKit.ACCENT),
                 margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1), 8, 0, 0, 0));
         root.addView(summary, margins(matchWrap(), 0, 12, 0, 0));
 
         HashMap<String, AppStat> appMap = new HashMap<>();
         for (AppStat stat : allApps) appMap.put(stat.packageName, stat);
         if (!visible.isEmpty()) {
-            root.addView(usageBarChartCard(visible, appMap, true), margins(matchWrap(), 0, 12, 0, 0));
+            root.addView(usageBarChartCard(visible, appMap, true, 0L), margins(matchWrap(), 0, 12, 0, 0));
         }
 
         LinearLayout filterRow = UiKit.row(host);
@@ -1840,9 +2081,9 @@ public final class CleanerPanel extends LinearLayout {
         root.addView(filterRow, margins(matchWrap(), 0, 4, 0, 0));
 
         if (visible.isEmpty()) {
-            boolean daySlot = usageSnapshot != null && usageSnapshot.slotHour >= 0;
-            root.addView(stateCard(daySlot ? "该时段暂无耗电记录" : "该周期暂无耗电记录",
-                            daySlot ? "所选 2 小时时段内没有前台活动；可切换其他时段或选择“全天”查看。"
+            boolean subRange = isPartialSnapshot(usageSnapshot);
+            root.addView(stateCard(subRange ? "该时段暂无耗电记录" : "该周期暂无耗电记录",
+                            subRange ? "所选时间范围内没有前台活动；可拖动上方滑块调整时间范围，或把两端拉到最外侧查看全部。"
                                     : "系统尚未记录该周期的前台活动；切换周期或稍后刷新再查看。"),
                     margins(matchWrap(), 0, 12, 0, 0));
             root.addView(UiKit.text(host, batteryFootnote(), 12.5f, UiKit.MUTED, false), margins(matchWrap(), 2, 10, 2, 12));
@@ -1861,21 +2102,1305 @@ public final class CleanerPanel extends LinearLayout {
         return root;
     }
 
+    // ------------------------------------------------------------ 空间腾挪 (space transfer)
+
+    private void registerMoveVolumeCallback() {
+        try {
+            moveStorageManager = host.getSystemService(StorageManager.class);
+            if (moveStorageManager == null) return;
+            moveVolumeCallback = new StorageManager.StorageVolumeCallback() {
+                @Override public void onStateChanged(final StorageVolume volume) {
+                    mainHandler.post(new Runnable() {
+                        @Override public void run() {
+                            if (!isActive()) return;
+                            checkMoveReminder();
+                            if (currentTab == TAB_MOVE_FILES || currentTab == TAB_MOVE_APPS) refreshVisibleUi();
+                            else updateNavCounts();
+                        }
+                    });
+                }
+            };
+            moveStorageManager.registerStorageVolumeCallback(host.getMainExecutor(), moveVolumeCallback);
+        } catch (Throwable ignored) {}
+    }
+
+    private void unregisterMoveVolumeCallback() {
+        if (moveStorageManager != null && moveVolumeCallback != null) {
+            try { moveStorageManager.unregisterStorageVolumeCallback(moveVolumeCallback); } catch (Throwable ignored) {}
+        }
+        moveVolumeCallback = null;
+        moveStorageManager = null;
+    }
+
+    private void checkMoveReminder() {
+        if (!isActive()) return;
+        ArrayList<TransferManager.TransferRecord> records = TransferManager.loadRecords(host);
+        if (records.isEmpty()) {
+            lastMissingVolumeKey = "";
+            return;
+        }
+        HashSet<String> mounted = new HashSet<>();
+        for (TransferManager.ExtVolume v : TransferManager.externalVolumes(host)) {
+            if (v.uuid != null) mounted.add(v.uuid);
+        }
+        int missing = 0;
+        StringBuilder key = new StringBuilder();
+        for (TransferManager.TransferRecord r : records) {
+            if (r.volumeUuid == null || !mounted.contains(r.volumeUuid)) {
+                missing++;
+                key.append(r.id).append(',');
+            }
+        }
+        if (missing <= 0) {
+            lastMissingVolumeKey = "";
+            return;
+        }
+        String k = key.toString();
+        if (k.equals(lastMissingVolumeKey)) return;
+        lastMissingVolumeKey = k;
+        AlertDialog dialog = new AlertDialog.Builder(host)
+                .setTitle("外置储存未连接")
+                .setMessage("检测到 " + missing + " 项搬移/备份记录所在的 U 盘未连接。\n\n在插回原 U 盘并恢复前，相关文件或应用安装包不可用；请勿删除 U 盘中的备份文件。")
+                .setPositiveButton("查看记录", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        showTab(TAB_MOVE_FILES);
+                    }
+                })
+                .setNegativeButton("知道了", null).show();
+        styleDialog(dialog, false);
+    }
+
+    private View createMovePage() {
+        final boolean filesMode = currentTab != TAB_MOVE_APPS;
+        if (filesMode) ensureMoveSources();
+        LinearLayout root = new LinearLayout(host);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(UiKit.BG);
+        root.setPadding(UiKit.dp(host, compactChrome ? 14 : 18), UiKit.dp(host, compactChrome ? 6 : 8),
+                UiKit.dp(host, compactChrome ? 14 : 18), UiKit.dp(host, 8));
+
+        ArrayList<TransferManager.ExtVolume> volumes = TransferManager.externalVolumes(host);
+        TransferManager.ExtVolume activeVolume = volumes.isEmpty() ? null : volumes.get(0);
+        ArrayList<TransferManager.TransferRecord> allRecords = TransferManager.loadRecords(host);
+
+        LinearLayout heading = UiKit.row(host);
+        LinearLayout words = new LinearLayout(host);
+        words.setOrientation(LinearLayout.VERTICAL);
+        TextView eyebrow = UiKit.medium(host, "空间腾挪", compactChrome ? 12 : 12.5f, UiKit.BATTERY);
+        eyebrow.setLetterSpacing(0.08f);
+        words.addView(eyebrow);
+        words.addView(UiKit.text(host, filesMode ? "文件搬家" : "应用备份",
+                compactChrome ? 22 : 24, UiKit.TEXT, true), margins(wrapWrap(), 0, 1, 0, 0));
+        words.addView(UiKit.text(host,
+                        filesMode
+                                ? "把本体里的文件夹或文件搬到 U 盘，逐文件校验后释放本体空间，可随时恢复到原位"
+                                : "把应用安装包备份到 U 盘，卸载后可直接从备份重新安装，避免重新下载",
+                        compactChrome ? 12.5f : 13.5f, UiKit.SECONDARY, false),
+                margins(wrapWrap(), 0, 3, 0, 0));
+        heading.addView(words, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        root.addView(heading);
+
+        root.addView(buildMoveVolumeCard(activeVolume, allRecords, volumes.size()),
+                margins(matchWrap(), 0, 12, 0, 0));
+        root.addView(buildMoveNoticeCard(), margins(matchWrap(), 0, 10, 0, 0));
+
+        LinearLayout body = filesMode
+                ? buildMoveFilesBody(activeVolume, allRecords)
+                : buildMoveAppsBody(activeVolume, allRecords);
+        ScrollView scroll = createScroll();
+        scroll.setFillViewport(true);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setClipToPadding(false);
+        scroll.addView(body, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+        root.addView(scroll, margins(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1), 0, 12, 0, 0));
+        return root;
+    }
+
+    private View buildMoveVolumeCard(final TransferManager.ExtVolume vol,
+                                     ArrayList<TransferManager.TransferRecord> records, int volumeCount) {
+        boolean connected = vol != null;
+        int accent = connected ? UiKit.ACCENT : UiKit.ORANGE;
+        int fill = connected ? UiKit.GREEN_BG : UiKit.ORANGE_BG;
+        LinearLayout card = UiKit.row(host);
+        card.setBackground(UiKit.outlined(fill, UiKit.alpha(accent, 150), 18, 1.5f, host));
+        card.setPadding(UiKit.dp(host, 16), UiKit.dp(host, 13), UiKit.dp(host, 16), UiKit.dp(host, 13));
+        TextView mark = UiKit.medium(host, connected ? "U" : "!", 22, accent);
+        mark.setGravity(Gravity.CENTER);
+        mark.setBackground(UiKit.rounded(UiKit.alpha(accent, 55), 24, host));
+        card.addView(mark, new LinearLayout.LayoutParams(UiKit.dp(host, 48), UiKit.dp(host, 48)));
+        LinearLayout words = new LinearLayout(host);
+        words.setOrientation(LinearLayout.VERTICAL);
+        TextView title = UiKit.medium(host, connected ? "已连接 U 盘" : "未检测到可用的 U 盘", compactChrome ? 16.5f : 17.5f, accent);
+        words.addView(title);
+        String bodyText;
+        if (connected) {
+            bodyText = vol.displayName() + "  ·  可用 " + StorageScanner.formatBytes(vol.freeBytes)
+                    + " / " + StorageScanner.formatBytes(vol.totalBytes)
+                    + "\n目标位置：U 盘 / " + TransferManager.getDestinationSubdir(host)
+                    + (volumeCount > 1 ? "（检测到 " + volumeCount + " 个外置卷，使用第一个）" : "");
+        } else {
+            int missing = countMissingVolumeRecords(records);
+            bodyText = "请插入 U 盘后点右上角「重新扫描」。"
+                    + (missing > 0 ? "\n有 " + missing + " 项记录位于未连接的外置盘，插回原盘后才能恢复或重装。" : "");
+        }
+        TextView body = UiKit.text(host, bodyText, compactChrome ? 12.5f : 13.5f, UiKit.TEXT, false);
+        body.setAlpha(0.9f);
+        body.setLineSpacing(0, 1.18f);
+        words.addView(body, margins(wrapWrap(), 0, 4, 0, 0));
+        card.addView(words, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 13, 0, 0, 0));
+        TextView action;
+        if (connected) {
+            action = moveActionButton("更改位置", UiKit.ACCENT, false);
+            action.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) { showMoveDestinationPicker(vol); }
+            });
+        } else {
+            action = moveActionButton("重新检查", UiKit.ORANGE, false);
+            action.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    checkMoveReminder();
+                    refreshVisibleUi();
+                }
+            });
+        }
+        card.addView(action, margins(wrapWrap(), 10, 0, 0, 0));
+        card.setContentDescription((connected ? "已连接外置储存：" : "未检测到外置储存：") + bodyText);
+        return card;
+    }
+
+    private View buildMoveNoticeCard() {
+        LinearLayout card = new LinearLayout(host);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(UiKit.outlined(UiKit.CARD, UiKit.STROKE, 16, 1, host));
+        card.setPadding(UiKit.dp(host, 16), UiKit.dp(host, 12), UiKit.dp(host, 16), UiKit.dp(host, 12));
+        card.addView(UiKit.medium(host, "腾挪前请知悉", 15.5f, UiKit.TEXT));
+        TextView text = UiKit.text(host,
+                "• 文件会复制到 U 盘并逐文件校验，校验通过后才删除本体原文件；应用只备份安装包（APK），不包含应用数据、账号或游戏进度。\n"
+                        + "• 搬走的顶层文件夹 / 文件会在原位置留下「<名称>_已搬到U盘.txt」提示，记录搬到哪块 U 盘、什么时间；恢复到本体后该提示会自动删除。\n"
+                        + "• 恢复或重装前，相关应用可能读不到被搬走的内容；卸载应用会清除其数据，无法恢复进度。\n"
+                        + "• 搬移、恢复过程中不要拔出 U 盘；若拔出会提示受影响记录。Android/data 与 Android/obb 受系统限制，无法读取或搬移。",
+                compactChrome ? 12.5f : 13f, UiKit.SECONDARY, false);
+        text.setLineSpacing(0, 1.2f);
+        card.addView(text, margins(wrapWrap(), 0, 6, 0, 0));
+        return card;
+    }
+
+    private TextView managementTabButton(String text, boolean selected, int accent) {
+        TextView button = UiKit.outlineButton(host, text,
+                selected ? accent : UiKit.SECONDARY,
+                selected ? UiKit.alpha(accent, 200) : UiKit.STROKE);
+        if (selected) button.setBackground(UiKit.ripple(UiKit.alpha(accent, 46), 14, host));
+        button.setTextSize(16f);
+        button.setMinHeight(UiKit.dp(host, 48));
+        button.setMinWidth(UiKit.dp(host, 132));
+        button.setPadding(UiKit.dp(host, 22), UiKit.dp(host, 9), UiKit.dp(host, 22), UiKit.dp(host, 9));
+        button.setContentDescription(text + (selected ? "，当前子页" : "，点击切换"));
+        return button;
+    }
+
+    private TextView moveActionButton(String text, int color, boolean filled) {
+        TextView button = filled
+                ? UiKit.button(host, text, color, Color.rgb(6, 24, 28))
+                : UiKit.outlineButton(host, text, color, UiKit.alpha(color, 170));
+        button.setTextSize(compactChrome ? 14f : 14.5f);
+        button.setMinHeight(UiKit.dp(host, 44));
+        button.setMinWidth(UiKit.dp(host, 88));
+        button.setPadding(UiKit.dp(host, 14), UiKit.dp(host, 7), UiKit.dp(host, 14), UiKit.dp(host, 7));
+        return button;
+    }
+
+    private void ensureMoveSources() {
+        if (!allFilesGranted || moveSourcesLoaded || moveSourcesLoading) return;
+        reloadMoveSources(false);
+    }
+
+    private void reloadMoveSources(boolean force) {
+        if (!allFilesGranted) return;
+        if (moveSourcesLoading) return;
+        moveSourcesLoading = true;
+        if (force) {
+            moveSources.clear();
+            moveSelected.clear();
+            moveSourcesLoaded = false;
+        }
+        final int generation = ++moveSourcesGeneration;
+        executor.execute(new Runnable() {
+            @Override public void run() {
+                final ArrayList<TransferManager.MoveSource> found = TransferManager.scanMoveSources();
+                mainHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (!isActive() || generation != moveSourcesGeneration) return;
+                        moveSourcesLoading = false;
+                        moveSourcesLoaded = true;
+                        moveSources = found;
+                        // Drop selections that no longer exist.
+                        HashSet<String> names = new HashSet<>();
+                        for (TransferManager.MoveSource s : found) names.add(s.name);
+                        moveSelected.retainAll(names);
+                        if (currentTab == TAB_MOVE_FILES) refreshVisibleUi();
+                    }
+                });
+            }
+        });
+    }
+
+    private ArrayList<TransferManager.TransferRecord> recordsOfType(List<TransferManager.TransferRecord> all, String type) {
+        ArrayList<TransferManager.TransferRecord> out = new ArrayList<>();
+        for (TransferManager.TransferRecord r : all) {
+            if (type.equals(r.type)) out.add(r);
+        }
+        return out;
+    }
+
+    private int countMissingVolumeRecords(List<TransferManager.TransferRecord> records) {
+        HashSet<String> mounted = new HashSet<>();
+        for (TransferManager.ExtVolume v : TransferManager.externalVolumes(host)) {
+            if (v.uuid != null) mounted.add(v.uuid);
+        }
+        int missing = 0;
+        for (TransferManager.TransferRecord r : records) {
+            if (r.volumeUuid == null || !mounted.contains(r.volumeUuid)) missing++;
+        }
+        return missing;
+    }
+
+    private View buildMoveMissingCard(List<TransferManager.TransferRecord> records) {
+        int missing = countMissingVolumeRecords(records);
+        if (missing <= 0) return null;
+        LinearLayout card = UiKit.row(host);
+        card.setBackground(UiKit.outlined(UiKit.ORANGE_BG, UiKit.alpha(UiKit.ORANGE, 190), 16, 1.5f, host));
+        card.setPadding(UiKit.dp(host, 14), UiKit.dp(host, 11), UiKit.dp(host, 14), UiKit.dp(host, 11));
+        TextView mark = UiKit.medium(host, "!", 20, UiKit.ORANGE);
+        mark.setGravity(Gravity.CENTER);
+        card.addView(mark, new LinearLayout.LayoutParams(UiKit.dp(host, 36), UiKit.dp(host, 36)));
+        TextView text = UiKit.text(host,
+                "有 " + missing + " 项记录的 U 盘未连接：插回原 U 盘前，相关内容不可恢复/重装。",
+                compactChrome ? 12.5f : 13.5f, UiKit.TEXT, false);
+        text.setLineSpacing(0, 1.15f);
+        card.addView(text, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 10, 0, 0, 0));
+        return card;
+    }
+
+    private LinearLayout buildMoveFilesBody(TransferManager.ExtVolume vol,
+                                            ArrayList<TransferManager.TransferRecord> allRecords) {
+        LinearLayout body = new LinearLayout(host);
+        body.setOrientation(LinearLayout.VERTICAL);
+        if (!allFilesGranted) {
+            body.addView(permissionBanner(true), margins(matchWrap(), 0, 0, 0, 10));
+            body.addView(stateCard("需要文件访问权限", "开启所有文件访问后，才能在共享存储与 U 盘之间搬移文件夹并校验文件。"), margins(matchWrap(), 0, 0, 0, 0));
+            return body;
+        }
+        ArrayList<TransferManager.TransferRecord> fileRecords = recordsOfType(allRecords, TransferManager.TYPE_FILE);
+        View missingCard = buildMoveMissingCard(fileRecords);
+        if (missingCard != null) body.addView(missingCard, margins(matchWrap(), 0, 0, 0, 10));
+
+        LinearLayout headerRow = UiKit.row(host);
+        headerRow.addView(UiKit.medium(host, "选择要搬到 U 盘的文件夹或文件", 16, UiKit.TEXT),
+                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        final TextView selectAll = moveActionButton("全选", UiKit.SECONDARY, false);
+        selectAll.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                if (moveSources.isEmpty()) return;
+                boolean all = moveSelected.size() >= moveSources.size();
+                moveSelected.clear();
+                if (!all) for (TransferManager.MoveSource s : moveSources) moveSelected.add(s.name);
+                refreshVisibleUi();
+            }
+        });
+        headerRow.addView(selectAll);
+        body.addView(headerRow);
+
+        TextView note = UiKit.text(host, "统计共享存储顶层目录，不包含 Android 目录（系统限制，无法读取 Android/data 与 Android/obb）。含视频、图片或音乐的文件夹会排在最前面。",
+                compactChrome ? 12f : 12.5f, UiKit.MUTED, false);
+        note.setLineSpacing(0, 1.15f);
+        body.addView(note, margins(matchWrap(), 0, 5, 0, 8));
+
+        LinearLayout quickRow = buildMoveQuickSelectRow();
+        if (quickRow != null) body.addView(quickRow, margins(matchWrap(), 0, 0, 0, 10));
+
+        LinearLayout actionRow = UiKit.row(host);
+        moveSelectionSummary = UiKit.medium(host, "", 14.5f, UiKit.SECONDARY);
+        actionRow.addView(moveSelectionSummary, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        movePrimaryAction = moveActionButton("搬到 U 盘", UiKit.ACCENT, true);
+        movePrimaryAction.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { confirmMoveSelectedFiles(vol); }
+        });
+        actionRow.addView(movePrimaryAction);
+        body.addView(actionRow, margins(matchWrap(), 0, 0, 0, 10));
+
+        if (moveSourcesLoading && moveSources.isEmpty()) {
+            body.addView(stateCard("正在统计可搬移目录…", "正在计算共享存储中各文件夹与文件的大小，仅在本机处理。"),
+                    margins(matchWrap(), 0, 12, 0, 12));
+        } else if (moveSources.isEmpty()) {
+            body.addView(stateCard("暂无可搬移的文件夹或文件", "共享存储中没有可显示的顶层目录或文件。"),
+                    margins(matchWrap(), 0, 12, 0, 12));
+        } else {
+            for (TransferManager.MoveSource source : moveSources) {
+                body.addView(buildMoveSourceRow(source), margins(matchWrap(), 0, 0, 0, 8));
+            }
+        }
+        updateMoveSelectionUi();
+
+        LinearLayout recordsTitle = UiKit.row(host);
+        recordsTitle.addView(UiKit.medium(host, "已搬到 U 盘（可恢复到本体）", 16, UiKit.TEXT),
+                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        body.addView(recordsTitle, margins(matchWrap(), 0, 18, 0, 8));
+        if (fileRecords.isEmpty()) {
+            body.addView(UiKit.text(host, "还没有搬移记录。搬移成功后，这里会显示恢复入口和所在 U 盘状态。",
+                    compactChrome ? 12.5f : 13f, UiKit.MUTED, false), margins(matchWrap(), 0, 0, 0, 8));
+        } else {
+            for (TransferManager.TransferRecord rec : fileRecords) {
+                body.addView(buildMoveFileRecordRow(rec), margins(matchWrap(), 0, 0, 0, 9));
+            }
+        }
+        return body;
+    }
+
+    /** Quick-select chips for video / image / music folders, shown above the source list. */
+    private LinearLayout buildMoveQuickSelectRow() {
+        if (moveSourcesLoading && moveSources.isEmpty()) return null;
+        int video = 0, image = 0, music = 0;
+        for (TransferManager.MoveSource s : moveSources) {
+            if (s.hasVideo()) video++;
+            if (s.hasImage()) image++;
+            if (s.hasMusic()) music++;
+        }
+        if (video == 0 && image == 0 && music == 0) return null;
+        LinearLayout row = UiKit.row(host);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(UiKit.medium(host, "快速选择", compactChrome ? 13.5f : 14f, UiKit.TEXT));
+        if (video > 0) row.addView(moveQuickChip("视频", video, 0), margins(wrapWrap(), 10, 0, 0, 0));
+        if (image > 0) row.addView(moveQuickChip("图片", image, 1), margins(wrapWrap(), 8, 0, 0, 0));
+        if (music > 0) row.addView(moveQuickChip("音乐", music, 2), margins(wrapWrap(), 8, 0, 0, 0));
+        return row;
+    }
+
+    private TextView moveQuickChip(String label, int count, final int mediaType) {
+        ArrayList<String> names = new ArrayList<>();
+        for (TransferManager.MoveSource s : moveSources) {
+            boolean match = mediaType == 0 ? s.hasVideo() : mediaType == 1 ? s.hasImage() : s.hasMusic();
+            if (match) names.add(s.name);
+        }
+        boolean allSelected = !names.isEmpty() && moveSelected.containsAll(names);
+        final int tint = mediaType == 0 ? UiKit.PURPLE : mediaType == 1 ? UiKit.IMAGE : UiKit.MUSIC;
+        TextView chip = UiKit.outlineButton(host, label + " " + count, allSelected ? tint : UiKit.SECONDARY,
+                allSelected ? UiKit.alpha(tint, 200) : UiKit.STROKE);
+        if (allSelected) chip.setBackground(UiKit.ripple(UiKit.alpha(tint, 46), 12, host));
+        chip.setTextSize(14f);
+        chip.setMinHeight(UiKit.dp(host, 44));
+        chip.setPadding(UiKit.dp(host, 16), UiKit.dp(host, 6), UiKit.dp(host, 16), UiKit.dp(host, 6));
+        chip.setContentDescription("快速选择含" + label + "的文件夹，共 " + count + " 个" + (allSelected ? "，已全部选中" : ""));
+        final ArrayList<String> targets = names;
+        chip.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                if (moveBusy) return;
+                boolean all = !targets.isEmpty() && moveSelected.containsAll(targets);
+                if (all) moveSelected.removeAll(targets);
+                else moveSelected.addAll(targets);
+                refreshVisibleUi();
+            }
+        });
+        return chip;
+    }
+
+    private View buildMoveSourceRow(final TransferManager.MoveSource source) {
+        final boolean selected = moveSelected.contains(source.name);
+        final LinearLayout row = UiKit.row(host);
+        row.setBackground(selected
+                ? UiKit.rippleOutlined(Color.rgb(16, 44, 44), UiKit.ACCENT, 16, host)
+                : UiKit.rippleOutlined(UiKit.CARD, UiKit.STROKE, 16, host));
+        row.setPadding(UiKit.dp(host, 12), UiKit.dp(host, 10), UiKit.dp(host, 16), UiKit.dp(host, 10));
+        row.setMinimumHeight(UiKit.dp(host, 62));
+        row.setClickable(true);
+        row.setFocusable(true);
+        final UiKit.CheckView check = new UiKit.CheckView(host, UiKit.ACCENT, 30f);
+        check.setChecked(selected);
+        check.setContentDescription(source.name);
+        row.addView(check, new LinearLayout.LayoutParams(UiKit.dp(host, 50), UiKit.dp(host, 50)));
+        LinearLayout words = new LinearLayout(host);
+        words.setOrientation(LinearLayout.VERTICAL);
+        TextView name = UiKit.medium(host, source.name, compactChrome ? 15.5f : 16.5f, UiKit.TEXT);
+        name.setMaxLines(1);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        words.addView(name);
+        StringBuilder mediaText = new StringBuilder();
+        if (source.hasVideo()) appendMediaCount(mediaText, "视频", source.videoFiles);
+        if (source.hasImage()) appendMediaCount(mediaText, "图片", source.imageFiles);
+        if (source.hasMusic()) appendMediaCount(mediaText, "音乐", source.musicFiles);
+        String meta = (source.directory ? "文件夹" : "文件") + " · "
+                + (source.directory ? source.fileCount + " 个文件 · " : "")
+                + (mediaText.length() > 0 ? mediaText + " · " : "")
+                + StorageScanner.formatBytes(source.sizeBytes);
+        TextView metaView = UiKit.text(host, meta, compactChrome ? 12.5f : 13f, UiKit.SECONDARY, false);
+        metaView.setMaxLines(1);
+        metaView.setEllipsize(TextUtils.TruncateAt.END);
+        words.addView(metaView, margins(wrapWrap(), 0, 3, 0, 0));
+        row.addView(words, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 6, 0, 8, 0));
+        TextView sizeView = UiKit.text(host, StorageScanner.formatBytes(source.sizeBytes), compactChrome ? 14.5f : 15.5f,
+                selected ? UiKit.ACCENT : UiKit.SECONDARY, true);
+        sizeView.setGravity(Gravity.END);
+        row.addView(sizeView);
+        View.OnClickListener listener = new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (moveBusy) return;
+                if (moveSelected.contains(source.name)) moveSelected.remove(source.name);
+                else moveSelected.add(source.name);
+                boolean now = moveSelected.contains(source.name);
+                check.setChecked(now);
+                row.setBackground(now
+                        ? UiKit.rippleOutlined(Color.rgb(16, 44, 44), UiKit.ACCENT, 16, host)
+                        : UiKit.rippleOutlined(UiKit.CARD, UiKit.STROKE, 16, host));
+                row.setContentDescription(source.name + (now ? "，已选中" : "，未选中") + "，" + meta);
+                updateMoveSelectionUi();
+            }
+        };
+        row.setOnClickListener(listener);
+        check.setOnClickListener(listener);
+        row.setContentDescription(source.name + (selected ? "，已选中" : "，未选中") + "，" + meta);
+        return row;
+    }
+
+    private static void appendMediaCount(StringBuilder out, String label, int count) {
+        if (count <= 0) return;
+        if (out.length() > 0) out.append(" / ");
+        out.append(label).append(" ").append(count);
+    }
+
+    private void updateMoveSelectionUi() {
+        if (moveSelectionSummary == null || movePrimaryAction == null) return;
+        long total = 0L;
+        int count = 0;
+        for (TransferManager.MoveSource s : moveSources) {
+            if (moveSelected.contains(s.name)) {
+                count++;
+                total = saturatedAdd(total, s.sizeBytes);
+            }
+        }
+        moveSelectionSummary.setText(count == 0
+                ? "未选择内容"
+                : "已选 " + count + " 项 · 共 " + StorageScanner.formatBytes(total));
+        boolean enabled = count > 0 && !moveBusy && !TransferManager.externalVolumes(host).isEmpty();
+        movePrimaryAction.setEnabled(enabled);
+        movePrimaryAction.setAlpha(enabled ? 1f : 0.45f);
+    }
+
+    private void confirmMoveSelectedFiles(final TransferManager.ExtVolume currentVol) {
+        if (moveBusy) return;
+        final ArrayList<TransferManager.MoveSource> chosen = new ArrayList<>();
+        long total = 0L;
+        StringBuilder names = new StringBuilder();
+        for (TransferManager.MoveSource s : moveSources) {
+            if (!moveSelected.contains(s.name)) continue;
+            chosen.add(s);
+            total = saturatedAdd(total, s.sizeBytes);
+            if (chosen.size() <= 6) {
+                if (names.length() > 0) names.append("、");
+                names.append(s.name);
+            }
+        }
+        if (chosen.isEmpty()) return;
+        if (chosen.size() > 6) names.append(" 等 ").append(chosen.size()).append(" 项");
+        ArrayList<TransferManager.ExtVolume> freshVolumes = TransferManager.externalVolumes(host);
+        if (freshVolumes.isEmpty()) {
+            Toast.makeText(host, "未连接 U 盘，请插入后再试", Toast.LENGTH_LONG).show();
+            refreshVisibleUi();
+            return;
+        }
+        final TransferManager.ExtVolume vol = freshVolumes.get(0);
+        final String dest = TransferManager.getDestinationSubdir(host);
+        AlertDialog dialog = new AlertDialog.Builder(host)
+                .setTitle("搬到 U 盘并释放本体空间？")
+                .setMessage("将把以下内容复制到 U 盘 / " + dest + "：\n" + names + "\n合计 " + StorageScanner.formatBytes(total) + "。\n\n"
+                        + "• 复制后会逐个文件校验，校验通过才删除本体原文件，预计释放约 " + StorageScanner.formatBytes(total) + "。\n"
+                        + "• 搬走后会在原位置留下「<名称>_已搬到U盘.txt」提示文件，说明搬去哪块 U 盘与恢复方法；恢复到本体后自动删除。\n"
+                        + "• 恢复前，依赖这些文件夹的应用可能读不到内容；之后可在下方记录里「恢复到本体」。\n"
+                        + "• 搬移过程中请勿拔出 U 盘。")
+                .setPositiveButton("开始搬移", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) { startMoveFiles(chosen, vol, dest); }
+                })
+                .setNegativeButton("取消", null).show();
+        styleDialog(dialog, false);
+    }
+
+    private AlertDialog createMoveProgressDialog(String title) {
+        AlertDialog dialog = new AlertDialog.Builder(host)
+                .setTitle(title)
+                .setMessage("准备中…")
+                .setCancelable(false)
+                .create();
+        dialog.show();
+        styleDialog(dialog, false);
+        moveProgressDialog = dialog;
+        return dialog;
+    }
+
+    private void updateMoveProgress(final AlertDialog dialog, final String phase, final String currentName,
+                                    final long doneBytes, final long totalBytes, final int doneFiles, final int totalFiles) {
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                if (dialog == null || !dialog.isShowing()) return;
+                long total = Math.max(1L, totalBytes);
+                int pct = (int) Math.min(100L, doneBytes * 100L / total);
+                StringBuilder msg = new StringBuilder();
+                msg.append(phase).append("…\n").append(StorageScanner.formatBytes(Math.min(doneBytes, total)))
+                        .append(" / ").append(StorageScanner.formatBytes(total)).append("（").append(pct).append("%）");
+                if (totalFiles > 1) msg.append("\n文件 ").append(Math.min(doneFiles + 1, totalFiles)).append(" / ").append(totalFiles);
+                if (currentName != null && !currentName.isEmpty()) {
+                    msg.append("\n当前：").append(truncateMiddle(currentName, 26));
+                }
+                msg.append("\n\n请勿拔出 U 盘或关闭应用。");
+                dialog.setMessage(msg.toString());
+            }
+        });
+    }
+
+    private String truncateMiddle(String value, int max) {
+        if (value == null) return "";
+        if (value.length() <= max) return value;
+        if (max <= 2) return value.substring(0, max);
+        return value.substring(0, max / 2 - 1) + "…" + value.substring(value.length() - (max - max / 2 - 1));
+    }
+
+    private void startMoveFiles(final ArrayList<TransferManager.MoveSource> chosen,
+                                final TransferManager.ExtVolume vol, final String destSubdir) {
+        if (moveBusy) return;
+        moveBusy = true;
+        updateHeader();
+        final AlertDialog progress = createMoveProgressDialog("正在搬到 U 盘…");
+        executor.execute(new Runnable() {
+            @Override public void run() {
+                TransferManager.ProgressCallback cb = new TransferManager.ProgressCallback() {
+                    @Override public void onProgress(String phase, String currentName, long doneBytes,
+                                                     long totalBytes, int doneFiles, int totalFiles) {
+                        updateMoveProgress(progress, phase, currentName, doneBytes, totalBytes, doneFiles, totalFiles);
+                    }
+                };
+                int ok = 0;
+                long bytes = 0L;
+                String error = null;
+                StringBuilder warnings = new StringBuilder();
+                for (TransferManager.MoveSource source : chosen) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        error = "操作已中断";
+                        break;
+                    }
+                    try {
+                        TransferManager.OpResult result = TransferManager.moveToUsb(host.getApplicationContext(), vol, destSubdir, source, cb);
+                        ok++;
+                        bytes += result.record.sizeBytes;
+                        if (result.warning != null) warnings.append("\n• ").append(result.warning);
+                    } catch (Throwable t) {
+                        error = source.name + "：" + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
+                        break;
+                    }
+                }
+                final int finalOk = ok;
+                final long finalBytes = bytes;
+                final String finalError = error;
+                final String finalWarnings = warnings.toString();
+                mainHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (progress.isShowing()) progress.dismiss();
+                        moveBusy = false;
+                        moveSelected.clear();
+                        if (currentTab == TAB_MOVE_FILES) {
+                            reloadMoveSources(true);
+                        }
+                        if (allFilesGranted) startFileScan();
+                        updateHeader();
+                        updateNavCounts();
+                        refreshVisibleUi();
+                        StringBuilder msg = new StringBuilder();
+                        if (finalOk > 0) {
+                            msg.append("已将 ").append(finalOk).append(" 项复制到 U 盘并校验，释放约 ")
+                                    .append(StorageScanner.formatBytes(finalBytes)).append("。\n\n")
+                                    .append("原位置已留下「<名称>_已搬到U盘.txt」提示文件；")
+                                    .append("之后可在「已搬到 U 盘」记录中恢复到本体，恢复时提示文件会自动删除。");
+                        }
+                        if (finalError != null) msg.append("\n\n未能完成：").append(finalError);
+                        if (finalWarnings.length() > 0) msg.append("\n").append(finalWarnings);
+                        AlertDialog done = new AlertDialog.Builder(host)
+                                .setTitle(finalOk > 0 ? (finalError == null ? "搬移完成" : "部分完成") : "搬移未完成")
+                                .setMessage(msg.length() == 0 ? "没有内容被搬移。" : msg.toString())
+                                .setPositiveButton("知道了", null).show();
+                        styleDialog(done, finalError != null || finalOk == 0);
+                    }
+                });
+            }
+        });
+    }
+
+    private View buildMoveFileRecordRow(final TransferManager.TransferRecord rec) {
+        LinearLayout card = new LinearLayout(host);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(UiKit.outlined(UiKit.CARD, UiKit.STROKE, 16, 1, host));
+        card.setPadding(UiKit.dp(host, 16), UiKit.dp(host, 12), UiKit.dp(host, 16), UiKit.dp(host, 12));
+        LinearLayout top = UiKit.row(host);
+        View dot = new View(host);
+        dot.setBackground(UiKit.rounded(UiKit.ACCENT, 4, host));
+        top.addView(dot, new LinearLayout.LayoutParams(UiKit.dp(host, 5), UiKit.dp(host, 40)));
+        LinearLayout words = new LinearLayout(host);
+        words.setOrientation(LinearLayout.VERTICAL);
+        TextView name = UiKit.medium(host, rec.name, compactChrome ? 15.5f : 16.5f, UiKit.TEXT);
+        name.setMaxLines(1);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        words.addView(name);
+        String meta = "文件 · " + StorageScanner.formatBytes(rec.sizeBytes) + " · " + rec.fileCount + " 个文件 · "
+                + formatMoveTime(rec.createdAt);
+        TextView metaView = UiKit.text(host, meta, compactChrome ? 12.5f : 13f, UiKit.SECONDARY, false);
+        metaView.setMaxLines(2);
+        words.addView(metaView, margins(wrapWrap(), 0, 3, 0, 0));
+        TextView destView = UiKit.text(host, "备份位置：U 盘 / " + rec.destRel, compactChrome ? 12f : 12.5f, UiKit.MUTED, false);
+        destView.setMaxLines(1);
+        destView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        words.addView(destView, margins(wrapWrap(), 0, 2, 0, 0));
+        top.addView(words, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 10, 0, 10, 0));
+        final TransferManager.ExtVolume recVol = TransferManager.findExactVolume(host, rec.volumeUuid);
+        boolean available = recVol != null;
+        top.addView(UiKit.badge(host, available ? "U 盘可访问" : "原 U 盘未连接",
+                available ? UiKit.ACCENT : UiKit.ORANGE,
+                available ? UiKit.GREEN_BG : UiKit.ORANGE_BG));
+        card.addView(top);
+        LinearLayout actions = UiKit.row(host);
+        actions.setGravity(Gravity.END);
+        TextView restore = moveActionButton(available ? "恢复到本体" : "插回原 U 盘后可恢复", UiKit.ACCENT, available);
+        restore.setEnabled(available && !moveBusy);
+        restore.setAlpha(available && !moveBusy ? 1f : 0.45f);
+        restore.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { confirmRestoreFile(rec); }
+        });
+        actions.addView(restore);
+        card.addView(actions, margins(matchWrap(), 0, 10, 0, 0));
+        card.setContentDescription("搬移记录：" + rec.name + "，" + meta + (available ? "，可恢复到本体" : "，原 U 盘未连接"));
+        return card;
+    }
+
+    private void confirmRestoreFile(final TransferManager.TransferRecord rec) {
+        if (moveBusy) return;
+        final TransferManager.ExtVolume vol = TransferManager.findExactVolume(host, rec.volumeUuid);
+        if (vol == null) {
+            Toast.makeText(host, "请插回原来的 U 盘后再恢复", Toast.LENGTH_LONG).show();
+            return;
+        }
+        final File target = new File(rec.sourcePath);
+        boolean exists = target.exists();
+        String message = "将把「" + rec.name + "」（" + StorageScanner.formatBytes(rec.sizeBytes) + "）从 U 盘恢复到本体原位：\n"
+                + rec.sourcePath + "\n\n"
+                + (exists ? "本体已存在同名内容，继续恢复会先删除本体现有内容，再以 U 盘备份替换。\n\n" : "")
+                + "恢复后会校验文件，成功后删除 U 盘中的这份备份并释放对应记录。\n恢复过程中请勿拔出 U 盘。";
+        AlertDialog dialog = new AlertDialog.Builder(host)
+                .setTitle(exists ? "覆盖本体并恢复？" : "恢复到本体？")
+                .setMessage(message)
+                .setPositiveButton(exists ? "覆盖并恢复" : "开始恢复", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) { startRestoreFile(rec, vol, target.exists()); }
+                })
+                .setNegativeButton("取消", null).show();
+        styleDialog(dialog, exists);
+    }
+
+    private void startRestoreFile(final TransferManager.TransferRecord rec, final TransferManager.ExtVolume vol,
+                                  final boolean overwrite) {
+        if (moveBusy) return;
+        moveBusy = true;
+        updateHeader();
+        final AlertDialog progress = createMoveProgressDialog("正在恢复到本体…");
+        executor.execute(new Runnable() {
+            @Override public void run() {
+                String error = null;
+                String warning = null;
+                try {
+                    TransferManager.OpResult result = TransferManager.restoreFileToOriginal(
+                            host.getApplicationContext(), vol, rec, overwrite,
+                            new TransferManager.ProgressCallback() {
+                                @Override public void onProgress(String phase, String currentName, long doneBytes,
+                                                                 long totalBytes, int doneFiles, int totalFiles) {
+                                    updateMoveProgress(progress, phase, currentName, doneBytes, totalBytes, doneFiles, totalFiles);
+                                }
+                            });
+                    warning = result.warning;
+                } catch (Throwable t) {
+                    error = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+                }
+                final String finalError = error;
+                final String finalWarning = warning;
+                mainHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (progress.isShowing()) progress.dismiss();
+                        moveBusy = false;
+                        if (currentTab == TAB_MOVE_FILES) reloadMoveSources(true);
+                        if (allFilesGranted) startFileScan();
+                        updateHeader();
+                        updateNavCounts();
+                        refreshVisibleUi();
+                        AlertDialog done = new AlertDialog.Builder(host)
+                                .setTitle(finalError == null ? "已恢复到本体" : "恢复未完成")
+                                .setMessage(finalError == null
+                                        ? "已将「" + rec.name + "」恢复到原位：\n" + rec.sourcePath
+                                        + (finalWarning == null ? "" : "\n\n" + finalWarning)
+                                        : "恢复「" + rec.name + "」失败：" + finalError + "\n\nU 盘备份仍保留，可重试恢复。")
+                                .setPositiveButton("知道了", null).show();
+                        styleDialog(done, finalError != null);
+                    }
+                });
+            }
+        });
+    }
+
+    private String formatMoveTime(long timeMs) {
+        if (timeMs <= 0L) return "";
+        return new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(new Date(timeMs));
+    }
+
+    private LinearLayout buildMoveAppsBody(final TransferManager.ExtVolume vol,
+                                           ArrayList<TransferManager.TransferRecord> allRecords) {
+        LinearLayout body = new LinearLayout(host);
+        body.setOrientation(LinearLayout.VERTICAL);
+        boolean needFiles = !allFilesGranted;
+        boolean needUsage = !usageGranted;
+        if (needFiles) body.addView(permissionBanner(true), margins(matchWrap(), 0, 0, 0, 9));
+        if (needUsage) body.addView(permissionBanner(false), margins(matchWrap(), 0, 0, 0, 9));
+        if (needFiles || needUsage) {
+            body.addView(stateCard("需要开启以上权限",
+                            "文件访问用于把安装包写入 U 盘；使用情况访问用于读取应用占用并排序。所有处理均在本机完成，不上传。"),
+                    margins(matchWrap(), 0, 0, 0, 10));
+            return body;
+        }
+        ArrayList<TransferManager.TransferRecord> appRecords = recordsOfType(allRecords, TransferManager.TYPE_APP);
+        View missingCard = buildMoveMissingCard(appRecords);
+        if (missingCard != null) body.addView(missingCard, margins(matchWrap(), 0, 0, 0, 10));
+
+        LinearLayout notice = new LinearLayout(host);
+        notice.setOrientation(LinearLayout.VERTICAL);
+        notice.setBackground(UiKit.outlined(UiKit.ORANGE_BG, UiKit.alpha(UiKit.ORANGE, 170), 16, 1, host));
+        notice.setPadding(UiKit.dp(host, 15), UiKit.dp(host, 11), UiKit.dp(host, 15), UiKit.dp(host, 11));
+        notice.addView(UiKit.medium(host, "只备份安装包，不备份应用数据", 15.5f, UiKit.ORANGE));
+        TextView noticeText = UiKit.text(host,
+                "备份的是当前版本的 APK 文件，之后即使卸载也能从 U 盘重新安装，避免重新下载。\n"
+                        + "账号、游戏进度与 Android/data、obb 数据不在备份范围内；卸载会清除它们且无法恢复。",
+                compactChrome ? 12.5f : 13f, UiKit.TEXT, false);
+        noticeText.setLineSpacing(0, 1.2f);
+        notice.addView(noticeText, margins(wrapWrap(), 0, 5, 0, 0));
+        body.addView(notice, margins(matchWrap(), 0, 0, 0, 12));
+
+        if (appsLoading && !appsLoaded) {
+            body.addView(stateCard("正在读取应用列表…", "正在读取本机应用占用大小，仅在本机处理。"),
+                    margins(matchWrap(), 0, 8, 0, 12));
+            return body;
+        }
+        if (!appsLoaded) {
+            body.addView(stateCard("尚未读取应用列表", "请点右上角「重新扫描」读取本机应用占用后再备份。"),
+                    margins(matchWrap(), 0, 8, 0, 12));
+        }
+        ArrayList<AppStat> apps = new ArrayList<>();
+        for (AppStat stat : allApps) {
+            if (stat.userApp && stat.totalBytes > 0L) apps.add(stat);
+        }
+        Collections.sort(apps, new Comparator<AppStat>() {
+            @Override public int compare(AppStat a, AppStat b) {
+                int c = Long.compare(b.totalBytes, a.totalBytes);
+                if (c != 0) return c;
+                return a.label.compareToIgnoreCase(b.label);
+            }
+        });
+        if (!apps.isEmpty()) {
+            LinearLayout titleRow = UiKit.row(host);
+            titleRow.addView(UiKit.medium(host, "已安装的用户应用", 16, UiKit.TEXT),
+                    new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+            titleRow.addView(UiKit.text(host, apps.size() + " 个 · 按总占用排序", compactChrome ? 12f : 12.5f, UiKit.MUTED, false));
+            body.addView(titleRow, margins(matchWrap(), 0, 4, 0, 8));
+            for (AppStat stat : apps) {
+                body.addView(buildMoveAppRow(stat, allRecords, vol), margins(matchWrap(), 0, 0, 0, 8));
+            }
+        }
+
+        LinearLayout recordsTitle = UiKit.row(host);
+        recordsTitle.addView(UiKit.medium(host, "已备份的应用安装包（可重新安装）", 16, UiKit.TEXT),
+                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        body.addView(recordsTitle, margins(matchWrap(), 0, 18, 0, 8));
+        if (appRecords.isEmpty()) {
+            body.addView(UiKit.text(host, "还没有备份的安装包。点上方应用的「备份 APK」，即可把当前版本保存到 U 盘。",
+                    compactChrome ? 12.5f : 13f, UiKit.MUTED, false), margins(matchWrap(), 0, 0, 0, 8));
+        } else {
+            for (TransferManager.TransferRecord rec : appRecords) {
+                body.addView(buildAppRecordRow(rec), margins(matchWrap(), 0, 0, 0, 9));
+            }
+        }
+        return body;
+    }
+
+    private View buildMoveAppRow(final AppStat stat, List<TransferManager.TransferRecord> records,
+                                 final TransferManager.ExtVolume vol) {
+        LinearLayout card = new LinearLayout(host);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(UiKit.outlined(UiKit.CARD, UiKit.STROKE, 16, 1, host));
+        card.setPadding(UiKit.dp(host, 14), UiKit.dp(host, 11), UiKit.dp(host, 14), UiKit.dp(host, 10));
+        LinearLayout top = UiKit.row(host);
+        int iconSize = UiKit.dp(host, compactChrome ? 46 : 50);
+        ImageView icon = new ImageView(host);
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        icon.setPadding(UiKit.dp(host, 5), UiKit.dp(host, 5), UiKit.dp(host, 5), UiKit.dp(host, 5));
+        icon.setBackground(UiKit.rounded(UiKit.BLUE_BG, 14, host));
+        if (stat.icon != null) icon.setImageDrawable(stat.icon);
+        top.addView(icon, new LinearLayout.LayoutParams(iconSize, iconSize));
+        LinearLayout words = new LinearLayout(host);
+        words.setOrientation(LinearLayout.VERTICAL);
+        TextView name = UiKit.medium(host, stat.label, compactChrome ? 15.5f : 16.5f, UiKit.TEXT);
+        name.setMaxLines(1);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        words.addView(name);
+        long versionCode = installedVersionCode(stat.packageName);
+        TransferManager.TransferRecord backup = findAppRecord(records, stat.packageName);
+        String meta = "总占用 " + StorageScanner.formatBytes(stat.totalBytes)
+                + " · 安装包 " + StorageScanner.formatBytes(stat.appBytes);
+        TextView metaView = UiKit.text(host, meta, compactChrome ? 12.5f : 13f, UiKit.SECONDARY, false);
+        metaView.setMaxLines(1);
+        metaView.setEllipsize(TextUtils.TruncateAt.END);
+        words.addView(metaView, margins(wrapWrap(), 0, 3, 0, 0));
+        top.addView(words, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 11, 0, 8, 0));
+        if (backup != null) {
+            boolean same = backup.versionCode == versionCode;
+            top.addView(UiKit.badge(host, same ? "已备份" : "有旧备份",
+                    same ? UiKit.ACCENT : UiKit.ORANGE, same ? UiKit.GREEN_BG : UiKit.ORANGE_BG));
+        }
+        card.addView(top);
+        LinearLayout actions = UiKit.row(host);
+        actions.setGravity(Gravity.END);
+        TextView backupBtn = moveActionButton(backup == null ? "备份 APK" : "更新备份", UiKit.ACCENT, false);
+        backupBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { confirmBackupApp(stat); }
+        });
+        TextView uninstallBtn = moveActionButton("卸载", UiKit.RED, false);
+        uninstallBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { confirmUninstallApp(stat); }
+        });
+        actions.addView(backupBtn);
+        actions.addView(uninstallBtn, margins(wrapWrap(), 8, 0, 0, 0));
+        card.addView(actions, margins(matchWrap(), 0, 9, 0, 0));
+        card.setContentDescription(stat.label + "，" + meta + (backup != null ? "，已有安装包备份" : "，未备份安装包"));
+        return card;
+    }
+
+    private View buildAppRecordRow(final TransferManager.TransferRecord rec) {
+        LinearLayout card = new LinearLayout(host);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(UiKit.outlined(UiKit.CARD, UiKit.STROKE, 16, 1, host));
+        card.setPadding(UiKit.dp(host, 16), UiKit.dp(host, 12), UiKit.dp(host, 16), UiKit.dp(host, 12));
+        LinearLayout top = UiKit.row(host);
+        View dot = new View(host);
+        dot.setBackground(UiKit.rounded(UiKit.ORANGE, 4, host));
+        top.addView(dot, new LinearLayout.LayoutParams(UiKit.dp(host, 5), UiKit.dp(host, 40)));
+        LinearLayout words = new LinearLayout(host);
+        words.setOrientation(LinearLayout.VERTICAL);
+        TextView name = UiKit.medium(host, rec.name + (rec.versionName == null || rec.versionName.isEmpty() ? "" : "  v" + rec.versionName),
+                compactChrome ? 15.5f : 16.5f, UiKit.TEXT);
+        name.setMaxLines(1);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        words.addView(name);
+        String meta = "应用安装包 · " + StorageScanner.formatBytes(rec.sizeBytes) + " · " + formatMoveTime(rec.createdAt);
+        TextView metaView = UiKit.text(host, meta, compactChrome ? 12.5f : 13f, UiKit.SECONDARY, false);
+        metaView.setMaxLines(1);
+        words.addView(metaView, margins(wrapWrap(), 0, 3, 0, 0));
+        TextView destView = UiKit.text(host, rec.packageName + " · 备份位置：U 盘 / " + rec.destRel,
+                compactChrome ? 12f : 12.5f, UiKit.MUTED, false);
+        destView.setMaxLines(1);
+        destView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        words.addView(destView, margins(wrapWrap(), 0, 2, 0, 0));
+        top.addView(words, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 10, 0, 10, 0));
+        final boolean installed = isPackageInstalled(rec.packageName);
+        final TransferManager.ExtVolume recVol = TransferManager.findExactVolume(host, rec.volumeUuid);
+        boolean available = recVol != null;
+        top.addView(UiKit.badge(host, installed ? "已安装" : (available ? "待重新安装" : "原 U 盘未连接"),
+                installed ? UiKit.ACCENT : UiKit.ORANGE, installed ? UiKit.GREEN_BG : UiKit.ORANGE_BG));
+        card.addView(top);
+        LinearLayout actions = UiKit.row(host);
+        actions.setGravity(Gravity.END);
+        if (!installed) {
+            TextView reinstall = moveActionButton(available ? "重新安装" : "插回原 U 盘后可重装", UiKit.ACCENT, available);
+            reinstall.setEnabled(available && !moveBusy);
+            reinstall.setAlpha(available && !moveBusy ? 1f : 0.45f);
+            reinstall.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) { confirmInstallBackup(rec); }
+            });
+            actions.addView(reinstall);
+        }
+        TextView delete = moveActionButton("删除备份", UiKit.RED, false);
+        delete.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { confirmDeleteAppBackup(rec); }
+        });
+        actions.addView(delete, margins(wrapWrap(), 8, 0, 0, 0));
+        card.addView(actions, margins(matchWrap(), 0, 9, 0, 0));
+        card.setContentDescription("应用备份：" + rec.name + "，" + meta + (installed ? "，当前已安装" : "，未安装"));
+        return card;
+    }
+
+    private TransferManager.TransferRecord findAppRecord(List<TransferManager.TransferRecord> records, String pkg) {
+        if (records == null || pkg == null) return null;
+        for (TransferManager.TransferRecord r : records) {
+            if (r.isApp() && pkg.equals(r.packageName)) return r;
+        }
+        return null;
+    }
+
+    private boolean isPackageInstalled(String pkg) {
+        try {
+            host.getPackageManager().getPackageInfo(pkg, 0);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private long installedVersionCode(String pkg) {
+        try {
+            android.content.pm.PackageInfo pi = host.getPackageManager().getPackageInfo(pkg, 0);
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? pi.getLongVersionCode() : pi.versionCode;
+        } catch (Throwable t) {
+            return -1L;
+        }
+    }
+
+    private void confirmBackupApp(final AppStat stat) {
+        if (moveBusy) return;
+        ArrayList<TransferManager.ExtVolume> volumes = TransferManager.externalVolumes(host);
+        if (volumes.isEmpty()) {
+            Toast.makeText(host, "未连接 U 盘，请插入后再备份", Toast.LENGTH_LONG).show();
+            refreshVisibleUi();
+            return;
+        }
+        final TransferManager.ExtVolume vol = volumes.get(0);
+        final String dest = TransferManager.getDestinationSubdir(host);
+        moveBusy = true;
+        updateHeader();
+        final AlertDialog progress = createMoveProgressDialog("正在备份安装包…");
+        executor.execute(new Runnable() {
+            @Override public void run() {
+                TransferManager.TransferRecord rec = null;
+                String error = null;
+                try {
+                    rec = TransferManager.backupApp(host.getApplicationContext(), vol, dest, stat.packageName, stat.label,
+                            new TransferManager.ProgressCallback() {
+                                @Override public void onProgress(String phase, String currentName, long doneBytes,
+                                                                 long totalBytes, int doneFiles, int totalFiles) {
+                                    updateMoveProgress(progress, phase, currentName, doneBytes, totalBytes, doneFiles, totalFiles);
+                                }
+                            });
+                } catch (Throwable t) {
+                    error = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+                }
+                final TransferManager.TransferRecord finalRec = rec;
+                final String finalError = error;
+                mainHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (progress.isShowing()) progress.dismiss();
+                        moveBusy = false;
+                        updateHeader();
+                        updateNavCounts();
+                        refreshVisibleUi();
+                        if (finalError != null) {
+                            AlertDialog fail = new AlertDialog.Builder(host)
+                                    .setTitle("备份安装包失败")
+                                    .setMessage("「" + stat.label + "」未能备份：" + finalError + "\n\n请检查 U 盘空间与连接状态后重试。")
+                                    .setPositiveButton("知道了", null).show();
+                            styleDialog(fail, true);
+                            return;
+                        }
+                        AlertDialog done = new AlertDialog.Builder(host)
+                                .setTitle("安装包已备份")
+                                .setMessage("「" + stat.label + "」"
+                                        + (finalRec.versionName == null || finalRec.versionName.isEmpty() ? "" : " v" + finalRec.versionName)
+                                        + " 的安装包（" + StorageScanner.formatBytes(finalRec.sizeBytes) + "）已保存到：\nU 盘 / "
+                                        + finalRec.destRel + "\n\n"
+                                        + "仅备份安装包，不包含应用数据、账号或游戏进度。\n"
+                                        + "卸载后可在「已备份的应用安装包」中重新安装，避免重新下载。")
+                                .setPositiveButton("卸载释放空间", new DialogInterface.OnClickListener() {
+                                    @Override public void onClick(DialogInterface d, int which) { confirmUninstallApp(stat); }
+                                })
+                                .setNegativeButton("暂不卸载", null).show();
+                        styleDialog(done, false);
+                    }
+                });
+            }
+        });
+    }
+
+    private void confirmUninstallApp(final AppStat stat) {
+        if (moveBusy) return;
+        final boolean hasBackup = findAppRecord(TransferManager.loadRecords(host), stat.packageName) != null;
+        String message = "将调用系统卸载「" + stat.label + "」，预计释放约 " + StorageScanner.formatBytes(stat.totalBytes) + "。\n\n"
+                + (hasBackup
+                ? "已备份该应用的安装包，卸载后可在「已备份的应用安装包」中重新安装；但应用数据、账号和游戏进度不会保留。"
+                : "尚未备份安装包。卸载会清除应用本体、应用数据及 Android/data、obb 中的游戏数据，无法恢复；\n建议先点「备份 APK」保存当前版本（仅本体，不含进度），或确认可从 PICO 商店重新下载。");
+        AlertDialog.Builder builder = new AlertDialog.Builder(host)
+                .setTitle("卸载应用释放空间？")
+                .setMessage(message)
+                .setPositiveButton("去卸载", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) { launchSystemUninstall(stat.packageName); }
+                })
+                .setNegativeButton("取消", null);
+        if (!hasBackup) {
+            builder.setNeutralButton("先备份 APK", new DialogInterface.OnClickListener() {
+                @Override public void onClick(DialogInterface d, int which) { confirmBackupApp(stat); }
+            });
+        }
+        AlertDialog dialog = builder.show();
+        styleDialog(dialog, true);
+        Button neutral = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+        if (neutral != null) {
+            neutral.setTextColor(UiKit.ACCENT);
+            neutral.setTextSize(16.5f);
+            neutral.setMinHeight(UiKit.dp(host, 48));
+            neutral.setPadding(UiKit.dp(host, 18), UiKit.dp(host, 10), UiKit.dp(host, 18), UiKit.dp(host, 10));
+        }
+    }
+
+    private void launchSystemUninstall(String packageName) {
+        pendingAppRefresh = true;
+        try {
+            Intent intent = new Intent(Intent.ACTION_UNINSTALL_PACKAGE, Uri.parse("package:" + packageName));
+            host.startActivity(intent);
+        } catch (Throwable t) {
+            try {
+                host.startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName)));
+            } catch (Throwable second) {
+                Toast.makeText(host, "未能打开系统卸载界面", Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    private void confirmInstallBackup(final TransferManager.TransferRecord rec) {
+        if (moveBusy) return;
+        final TransferManager.ExtVolume vol = TransferManager.findExactVolume(host, rec.volumeUuid);
+        if (vol == null) {
+            Toast.makeText(host, "请插回原来的 U 盘后再重新安装", Toast.LENGTH_LONG).show();
+            return;
+        }
+        android.content.pm.PackageManager pm = host.getPackageManager();
+        if (!pm.canRequestPackageInstalls()) {
+            AlertDialog dialog = new AlertDialog.Builder(host)
+                    .setTitle("需要允许安装未知应用")
+                    .setMessage("要从 U 盘重新安装「" + rec.name + "」的备份安装包，需要允许本应用安装未知应用。系统会弹出授权页面，请开启后返回重试。")
+                    .setPositiveButton("去设置", new DialogInterface.OnClickListener() {
+                        @Override public void onClick(DialogInterface d, int which) {
+                            try {
+                                host.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        Uri.parse("package:" + host.getPackageName())));
+                            } catch (Throwable t) {
+                                Toast.makeText(host, "未能打开安装授权设置", Toast.LENGTH_SHORT).show();
+                            }
+                        }
+                    })
+                    .setNegativeButton("取消", null).show();
+            styleDialog(dialog, false);
+            return;
+        }
+        AlertDialog confirm = new AlertDialog.Builder(host)
+                .setTitle("重新安装应用？")
+                .setMessage("将从 U 盘安装「" + rec.name + "」"
+                        + (rec.versionName == null || rec.versionName.isEmpty() ? "" : " v" + rec.versionName)
+                        + " 的备份安装包（" + StorageScanner.formatBytes(rec.sizeBytes) + "）。\n\n"
+                        + "仅恢复应用本体，不包含应用数据、账号或游戏进度；安装包来自 U 盘，无需重新下载。\n"
+                        + "接下来系统会弹出安装确认，请选择安装。")
+                .setPositiveButton("开始安装", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) { startInstallBackup(rec, vol); }
+                })
+                .setNegativeButton("取消", null).show();
+        styleDialog(confirm, false);
+    }
+
+    private void startInstallBackup(final TransferManager.TransferRecord rec, final TransferManager.ExtVolume vol) {
+        if (moveBusy) return;
+        ArrayList<File> apks = TransferManager.listBackupApks(vol, rec);
+        if (apks.size() == 1) {
+            try {
+                Uri apkUri = ApkProvider.uriFor(rec.id, 0);
+                Intent intent = new Intent(Intent.ACTION_VIEW);
+                intent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                host.startActivity(intent);
+                pendingAppRefresh = true;
+                Toast.makeText(host, "请在系统安装界面中确认安装", Toast.LENGTH_LONG).show();
+            } catch (Throwable t) {
+                AlertDialog fail = new AlertDialog.Builder(host)
+                        .setTitle("无法打开系统安装界面")
+                        .setMessage("「" + rec.name + "」安装失败：" + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage()))
+                        .setPositiveButton("知道了", null).show();
+                styleDialog(fail, true);
+            }
+            refreshVisibleUi();
+            return;
+        }
+        moveBusy = true;
+        updateHeader();
+        final AlertDialog progress = createMoveProgressDialog("正在准备安装…");
+        if (progress.isShowing()) progress.setMessage("正在把备份安装包写入系统安装会话…");
+        executor.execute(new Runnable() {
+            @Override public void run() {
+                String error = null;
+                try {
+                    TransferManager.installBackupApks(host.getApplicationContext(), vol, rec);
+                } catch (Throwable t) {
+                    error = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+                }
+                final String finalError = error;
+                mainHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (progress.isShowing()) progress.dismiss();
+                        moveBusy = false;
+                        updateHeader();
+                        if (finalError != null) {
+                            AlertDialog fail = new AlertDialog.Builder(host)
+                                    .setTitle("无法安装备份")
+                                    .setMessage("「" + rec.name + "」安装失败：" + finalError + "\n\n如果系统提示签名或版本冲突，请先卸载现有版本或确认备份来源。")
+                                    .setPositiveButton("知道了", null).show();
+                            styleDialog(fail, true);
+                        } else {
+                            pendingAppRefresh = true;
+                            Toast.makeText(host, "请在系统安装确认弹窗中选择安装", Toast.LENGTH_LONG).show();
+                        }
+                        refreshVisibleUi();
+                    }
+                });
+            }
+        });
+    }
+
+    private void confirmDeleteAppBackup(final TransferManager.TransferRecord rec) {
+        if (moveBusy) return;
+        final TransferManager.ExtVolume vol = TransferManager.findExactVolume(host, rec.volumeUuid);
+        if (vol == null) {
+            Toast.makeText(host, "原 U 盘未连接，无法删除 U 盘上的备份文件", Toast.LENGTH_LONG).show();
+            return;
+        }
+        AlertDialog confirm = new AlertDialog.Builder(host)
+                .setTitle("删除安装包备份？")
+                .setMessage("将从 U 盘删除「" + rec.name + "」的安装包备份（" + StorageScanner.formatBytes(rec.sizeBytes)
+                        + "）。\n\n已安装的应用不受影响；删除后如需重新安装，只能重新下载或重新备份。")
+                .setPositiveButton("删除备份", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) { deleteAppBackup(rec, vol); }
+                })
+                .setNegativeButton("取消", null).show();
+        styleDialog(confirm, true);
+    }
+
+    private void deleteAppBackup(final TransferManager.TransferRecord rec, final TransferManager.ExtVolume vol) {
+        if (moveBusy) return;
+        moveBusy = true;
+        updateHeader();
+        final AlertDialog progress = createMoveProgressDialog("正在删除备份…");
+        if (progress.isShowing()) progress.setMessage("正在删除 U 盘中的备份文件…");
+        executor.execute(new Runnable() {
+            @Override public void run() {
+                TransferManager.deleteAppBackup(host.getApplicationContext(), rec, vol);
+                mainHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (progress.isShowing()) progress.dismiss();
+                        moveBusy = false;
+                        updateHeader();
+                        updateNavCounts();
+                        refreshVisibleUi();
+                        Toast.makeText(host, "已删除「" + rec.name + "」的安装包备份", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
+        });
+    }
+
+    private void showMoveDestinationPicker(final TransferManager.ExtVolume vol) {
+        if (vol == null || moveBusy) return;
+        final String current = TransferManager.getDestinationSubdir(host);
+        final ArrayList<String> optionValues = new ArrayList<>();
+        final ArrayList<String> optionLabels = new ArrayList<>();
+        optionLabels.add("默认位置：" + TransferManager.DEFAULT_DEST + (TransferManager.DEFAULT_DEST.equals(current) ? "（当前）" : ""));
+        optionValues.add(TransferManager.DEFAULT_DEST);
+        File[] children = vol.root.listFiles();
+        if (children != null) {
+            ArrayList<String> dirs = new ArrayList<>();
+            for (File f : children) {
+                if (f == null || !f.isDirectory()) continue;
+                String n = f.getName();
+                if (n == null || n.startsWith(".") || TransferManager.DEFAULT_DEST.equals(n)) continue;
+                dirs.add(n);
+            }
+            Collections.sort(dirs, String.CASE_INSENSITIVE_ORDER);
+            for (String d : dirs) {
+                optionLabels.add(d + (d.equals(current) ? "（当前）" : ""));
+                optionValues.add(d);
+            }
+        }
+        optionLabels.add("新建文件夹…");
+        optionValues.add(null);
+        AlertDialog dialog = new AlertDialog.Builder(host)
+                .setTitle("选择 U 盘内的目标位置")
+                .setItems(optionLabels.toArray(new String[0]), new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        String value = optionValues.get(which);
+                        if (value == null) {
+                            showNewMoveDestDialog(vol);
+                            return;
+                        }
+                        TransferManager.setDestinationSubdir(host, value);
+                        Toast.makeText(host, "目标位置已设为：U 盘 / " + TransferManager.getDestinationSubdir(host), Toast.LENGTH_SHORT).show();
+                        refreshVisibleUi();
+                    }
+                })
+                .setNegativeButton("取消", null).show();
+        styleDialog(dialog, false);
+    }
+
+    private void showNewMoveDestDialog(final TransferManager.ExtVolume vol) {
+        final EditText input = new EditText(host);
+        input.setSingleLine(true);
+        input.setInputType(InputType.TYPE_CLASS_TEXT);
+        input.setText(TransferManager.getDestinationSubdir(host));
+        input.setSelection(input.getText().length());
+        input.setTextColor(UiKit.TEXT);
+        input.setHintTextColor(UiKit.MUTED);
+        input.setHint("文件夹名称，例如 PICO空间腾挪");
+        FrameLayout box = new FrameLayout(host);
+        box.setPadding(UiKit.dp(host, 22), UiKit.dp(host, 6), UiKit.dp(host, 22), 0);
+        box.addView(input, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+        final AlertDialog dialog = new AlertDialog.Builder(host)
+                .setTitle("新建 U 盘目标文件夹")
+                .setView(box)
+                .setPositiveButton("使用该位置", null)
+                .setNegativeButton("取消", null).create();
+        dialog.show();
+        styleDialog(dialog, false);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                String clean = TransferManager.sanitizeRelative(input.getText().toString());
+                File dir = new File(vol.root, clean);
+                if (dir.exists() && !dir.isDirectory()) {
+                    Toast.makeText(host, "同名文件已存在，请换一个名称", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                if (!dir.exists() && !dir.mkdirs()) {
+                    Toast.makeText(host, "无法创建该文件夹，请检查 U 盘状态", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                TransferManager.setDestinationSubdir(host, clean);
+                dialog.dismiss();
+                refreshVisibleUi();
+            }
+        });
+    }
+
     private LinearLayout buildPeriodRow(int accent) {
         LinearLayout container = new LinearLayout(host);
         container.setOrientation(LinearLayout.VERTICAL);
         LinearLayout periodRow = UiKit.row(host);
         periodRow.addView(UiKit.medium(host, "统计周期", 15, UiKit.TEXT));
-        int[] periods = {USAGE_PERIOD_HOUR, USAGE_PERIOD_DAY, USAGE_PERIOD_MONTH};
-        String[] periodLabels = {"小时", "日", "月"};
+        int[] periods = {USAGE_PERIOD_HOUR, USAGE_PERIOD_DAY, USAGE_PERIOD_WEEK, USAGE_PERIOD_MONTH};
+        String[] periodLabels = {"小时", "日", "周", "月"};
         for (int i = 0; i < periods.length; i++) {
             final int period = periods[i];
             TextView periodButton = usagePeriodButton(periodLabels[i], usagePeriod == period, accent);
             periodButton.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View view) {
-                    if (usagePeriod == period && usageSlotHour == -1
+                    if (usagePeriod == period && usageRangeStart == -1 && usageRangeEnd == -1
                             && usageSnapshot != null && usageSnapshot.period == period) return;
-                    startUsageScan(period, -1);
+                    startUsageScan(period, -1, -1);
                     refreshVisibleUi();
                 }
             });
@@ -1886,81 +3411,122 @@ public final class CleanerPanel extends LinearLayout {
         rangeView.setMaxLines(2);
         periodRow.addView(rangeView, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 8, 0, 0, 0));
         container.addView(periodRow, matchWrap());
-        if (usagePeriod == USAGE_PERIOD_DAY) {
-            container.addView(buildSlotGrid(accent), margins(matchWrap(), 0, 8, 0, 0));
+        if (usagePeriod != USAGE_PERIOD_HOUR) {
+            container.addView(buildRangeSlider(accent), margins(matchWrap(), 0, 8, 0, 0));
         }
         return container;
     }
 
-    /** In day mode, lets the user narrow the view to any 2-hour slot of today (or back to the whole day). */
-    private LinearLayout buildSlotGrid(int accent) {
-        LinearLayout grid = new LinearLayout(host);
-        grid.setOrientation(LinearLayout.VERTICAL);
-        int[] hours = {-1, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22};
-        for (int row = 0; row < 2; row++) {
-            LinearLayout line = UiKit.row(host);
-            for (int col = 0; col < 7; col++) {
-                int idx = row * 7 + col;
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
-                lp.leftMargin = UiKit.dp(host, col == 0 ? 0 : 5);
-                lp.rightMargin = UiKit.dp(host, col == 6 ? 0 : 5);
-                if (idx >= hours.length) {
-                    // A plain View with WRAP_CONTENT expands to the available height; keep the
-                    // spacer at the same fixed height as the slot chips.
-                    View spacer = new View(host);
-                    line.addView(spacer, new LinearLayout.LayoutParams(0, UiKit.dp(host, 44), 1));
-                    continue;
-                }
-                final int hour = hours[idx];
-                String label = hour < 0 ? "全天" : slotLabel(hour);
-                TextView chip = usageSlotButton(label, hour, usageSlotHour == hour, accent);
-                chip.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View view) {
-                        if (usageSlotHour == hour && usageSnapshot != null
-                                && usageSnapshot.period == USAGE_PERIOD_DAY && usageSnapshot.slotHour == hour) return;
-                        startUsageScan(USAGE_PERIOD_DAY, hour);
-                        refreshVisibleUi();
-                    }
-                });
-                line.addView(chip, lp);
+    private static boolean isPartialSnapshot(UsageScanner.UsageSnapshot snapshot) {
+        if (snapshot == null) return false;
+        return snapshot.rangeStartUnit > 0 || snapshot.rangeEndUnit < snapshot.totalUnits;
+    }
+
+    /** Dual-handle range slider: day = 24h bar with 2h ticks, week = 7 days, month = days of month. */
+    private View buildRangeSlider(int accent) {
+        final int maxUnit;
+        final int step;
+        final int minSpan;
+        final float[] tickPositions;
+        final float[] labelPositions;
+        final String[] labelTexts;
+        if (usagePeriod == USAGE_PERIOD_WEEK) {
+            maxUnit = 7;
+            step = 1;
+            minSpan = 1;
+            String[] names = {"周一", "周二", "周三", "周四", "周五", "周六", "周日"};
+            // Tick marks on day boundaries (same coordinates the handles snap to),
+            // day labels centered inside each of the 7 equal cells.
+            tickPositions = new float[8];
+            for (int i = 0; i <= 7; i++) tickPositions[i] = i;
+            labelPositions = new float[7];
+            labelTexts = new String[7];
+            for (int i = 0; i < 7; i++) {
+                labelPositions[i] = i + 0.5f;
+                labelTexts[i] = names[i];
             }
-            grid.addView(line, row == 0 ? matchWrap() : margins(matchWrap(), 0, 6, 0, 0));
+        } else if (usagePeriod == USAGE_PERIOD_MONTH) {
+            int days = Calendar.getInstance().getActualMaximum(Calendar.DAY_OF_MONTH);
+            maxUnit = days;
+            step = 1;
+            minSpan = 1;
+            // Ruler ticks on every day boundary so handles always land on a tick;
+            // labels centered inside the day cells (1/8/15/22/29 + last day).
+            tickPositions = new float[days + 1];
+            for (int i = 0; i <= days; i++) tickPositions[i] = i;
+            ArrayList<Float> pos = new ArrayList<>();
+            ArrayList<String> texts = new ArrayList<>();
+            int[] marks = {1, 8, 15, 22, 29};
+            for (int mark : marks) {
+                if (mark > days) continue;
+                pos.add(mark - 0.5f);
+                texts.add(mark + "日");
+            }
+            if (days != 29) {
+                // 29-day months already label "29日" at the last cell; others add the final day.
+                pos.add(days - 0.5f);
+                texts.add(days + "日");
+            }
+            labelPositions = new float[pos.size()];
+            labelTexts = new String[pos.size()];
+            for (int i = 0; i < pos.size(); i++) {
+                labelPositions[i] = pos.get(i);
+                labelTexts[i] = texts.get(i);
+            }
+        } else {
+            maxUnit = 24;
+            step = 2;
+            minSpan = 2;
+            tickPositions = new float[13];
+            labelPositions = new float[13];
+            labelTexts = new String[13];
+            for (int i = 0; i < 13; i++) {
+                tickPositions[i] = i * 2f;
+                labelPositions[i] = i * 2f;
+                labelTexts[i] = String.format(Locale.CHINA, "%02d", i * 2);
+            }
         }
-        return grid;
-    }
-
-    private TextView usageSlotButton(String text, int hour, boolean selected, int accent) {
-        TextView button = UiKit.outlineButton(host, text,
-                selected ? accent : UiKit.SECONDARY,
-                selected ? UiKit.alpha(accent, 190) : UiKit.STROKE);
-        if (selected) button.setBackground(UiKit.ripple(UiKit.alpha(accent, 40), 12, host));
-        button.setTextSize(13.5f);
-        button.setGravity(Gravity.CENTER);
-        button.setMaxLines(1);
-        button.setMinHeight(UiKit.dp(host, 44));
-        button.setMinWidth(0);
-        button.setPadding(UiKit.dp(host, 4), UiKit.dp(host, 6), UiKit.dp(host, 4), UiKit.dp(host, 6));
-        String desc = hour < 0 ? "全天" : slotDescription(hour);
-        button.setContentDescription(desc + (selected ? "，当前时段" : "，点击查看该时段"));
-        return button;
-    }
-
-    private static String slotLabel(int hour) {
-        return String.format(Locale.CHINA, "%02d–%02d", hour, hour + 2);
-    }
-
-    private String slotDescription(int hour) {
-        return String.format(Locale.CHINA, "%02d:00 至 %02d:00", hour, hour + 2);
+        int start = usageRangeStart;
+        int end = usageRangeEnd;
+        if (start < 0 || end < 0 || end > maxUnit || start >= end) {
+            start = 0;
+            end = maxUnit;
+        }
+        RangeSliderView slider = new RangeSliderView(host);
+        slider.configure(maxUnit, step, minSpan, tickPositions, labelPositions, labelTexts, accent);
+        slider.setRange(start, end);
+        final int period = usagePeriod;
+        slider.setFormatter(new RangeSliderView.Formatter() {
+            @Override public String format(int s, int e) {
+                if (period == USAGE_PERIOD_WEEK) {
+                    String[] names = {"周一", "周二", "周三", "周四", "周五", "周六", "周日"};
+                    if (s == 0 && e == 7) return "整周 · 周一–周日";
+                    return names[Math.max(0, Math.min(6, s))] + "–" + names[Math.max(0, Math.min(6, e - 1))];
+                }
+                if (period == USAGE_PERIOD_MONTH) {
+                    if (s == 0 && e == maxUnit) return "整月 1–" + maxUnit + "日";
+                    return (s + 1) + "–" + e + "日";
+                }
+                if (s == 0 && e == 24) return "全天 00:00–24:00";
+                return String.format(Locale.CHINA, "%02d:00–%02d:00", s, e);
+            }
+        });
+        slider.setListener(new RangeSliderView.Listener() {
+            @Override public void onRangeChanged(int s, int e, boolean finished) {
+                if (!finished) return;
+                if (s == usageRangeStart && e == usageRangeEnd) return;
+                startUsageScan(period, s, e);
+                refreshVisibleUi();
+            }
+        });
+        return slider;
     }
 
     private String currentRangeLabel() {
         if (usageSnapshot != null && usageSnapshot.rangeLabel != null) return usageSnapshot.rangeLabel;
         if (usagePeriod == USAGE_PERIOD_HOUR) return "本小时";
         if (usagePeriod == USAGE_PERIOD_MONTH) return "本月";
-        if (usagePeriod == USAGE_PERIOD_DAY && usageSlotHour >= 0) {
-            String end = usageSlotHour == 22 ? "24:00" : String.format(Locale.CHINA, "%02d:00", usageSlotHour + 2);
-            return "今日 " + slotDescription(usageSlotHour).substring(0, 5) + "–" + end;
-        }
+        if (usagePeriod == USAGE_PERIOD_WEEK) return "本周";
         return "今日";
     }
 
@@ -1978,8 +3544,8 @@ public final class CleanerPanel extends LinearLayout {
         TextView title = UiKit.medium(host, "耗电为估算值，不是系统实测", compactChrome ? 16.5f : 17.5f, UiKit.ORANGE);
         words.addView(title);
         String bodyText = system
-                ? "系统功耗接口只提供开机以来的累计值，无法按小时 / 日 / 月拆分；本页按「前台时长 × 350 mAh/小时」折算，仅供比较应用耗电的相对高低。"
-                : "系统未向本应用开放按应用的电池统计。本页按「前台时长 × 350 mAh/小时」折算，仅用于比较哪些应用更耗电，不代表真实消耗的电量。";
+                ? "系统功耗接口只提供开机以来的累计值，无法按周期拆分；本页按「各应用前台时长 × 350 mAh/小时」分别折算后相加，仅供比较应用耗电的相对高低。"
+                : "系统未向本应用开放按应用的电池统计。本页按「各应用前台时长 × 350 mAh/小时」分别折算后相加，仅用于比较哪些应用更耗电，不代表真实消耗的电量。";
         TextView body = UiKit.text(host, bodyText, compactChrome ? 13f : 13.5f, UiKit.TEXT, false);
         body.setAlpha(0.88f);
         body.setLineSpacing(0, 1.2f);
@@ -1990,11 +3556,11 @@ public final class CleanerPanel extends LinearLayout {
     }
 
     private String usageFootnote() {
-        return "使用时长来自系统 UsageStats，日 / 月按自然日与自然月从活动事件计算，“日”下可再选择全天或每 2 小时一段；小时按整点区间计算。系统只保留近期事件，超出范围会在周期旁注明起始日期。数据仅在本机读取，不保存、不上传。";
+        return "使用时长来自系统活动事件。系统使用时间为各应用前台区间的并集，多应用同时使用时只计一次；下方应用时长为各应用各自时长，可能重叠。支持小时 / 日 / 周 / 月，周从周一 0 点起算；日、周、月可在上方滑块条拖动两端选择时间范围（日按 2 小时刻度、周按天、月按日）。系统只保留近期事件，超出范围会在区间旁注明。数据仅在本机读取，不保存、不上传。";
     }
 
     private String batteryFootnote() {
-        return "估算公式：前台使用时长 × 350 mAh/小时。系统未向本机第三方应用开放按应用的电池统计，结果仅用于比较应用耗电的相对高低。数据仅在本机读取，不保存、不上传。";
+        return "估算公式：各应用前台使用时长 × 350 mAh/小时。多应用同时使用时分别折算并相加，合计可能大于系统使用时间。系统未向本机第三方应用开放按应用的电池统计，结果仅用于比较应用耗电的相对高低。数据仅在本机读取，不保存、不上传。";
     }
 
     private ArrayList<UsageScanner.UsageEntry> filterUsageEntries(UsageScanner.UsageSnapshot snapshot) {
@@ -2045,27 +3611,36 @@ public final class CleanerPanel extends LinearLayout {
     }
 
     private View usageBarChartCard(ArrayList<UsageScanner.UsageEntry> visible,
-                                   HashMap<String, AppStat> appMap, boolean battery) {
+                                   HashMap<String, AppStat> appMap, boolean battery, long systemUsageMs) {
         int accent = battery ? UiKit.ORANGE : UiKit.GOLD;
-        int count = Math.min(CHART_MAX_BARS, visible.size());
+        int appCount = Math.min(CHART_MAX_BARS, visible.size());
+        int offset = battery ? 0 : 1;
+        int count = appCount + offset;
         String[] labels = new String[count];
         double[] values = new double[count];
         String[] valueLabels = new String[count];
         StringBuilder desc = new StringBuilder();
-        for (int i = 0; i < count; i++) {
+        if (!battery) {
+            labels[0] = "系统使用";
+            values[0] = Math.max(0L, systemUsageMs);
+            valueLabels[0] = compactDuration(systemUsageMs);
+            desc.append("系统使用 ").append(UsageScanner.formatDuration(systemUsageMs));
+        }
+        for (int i = 0; i < appCount; i++) {
+            int index = offset + i;
             UsageScanner.UsageEntry entry = visible.get(i);
             AppStat stat = appMap.get(entry.packageName);
             String appLabel = stat != null ? stat.label : entry.packageName;
-            labels[i] = appLabel;
+            labels[index] = appLabel;
             if (battery) {
-                values[i] = entry.estimatedMah;
-                valueLabels[i] = compactMah(entry.estimatedMah);
-                if (i > 0) desc.append("，");
+                values[index] = entry.estimatedMah;
+                valueLabels[index] = compactMah(entry.estimatedMah);
+                if (index > 0) desc.append("，");
                 desc.append(appLabel).append("估算 ").append(UsageScanner.formatMah(entry.estimatedMah));
             } else {
-                values[i] = entry.foregroundMs;
-                valueLabels[i] = compactDuration(entry.foregroundMs);
-                if (i > 0) desc.append("，");
+                values[index] = entry.foregroundMs;
+                valueLabels[index] = compactDuration(entry.foregroundMs);
+                if (index > 0) desc.append("，");
                 desc.append(appLabel).append(" ").append(UsageScanner.formatDuration(entry.foregroundMs));
             }
         }
@@ -2075,20 +3650,31 @@ public final class CleanerPanel extends LinearLayout {
         card.setPadding(UiKit.dp(host, 16), UiKit.dp(host, 13), UiKit.dp(host, 16), UiKit.dp(host, 12));
 
         LinearLayout header = UiKit.row(host);
-        TextView title = UiKit.medium(host, (battery ? "估算耗电概览" : "使用时长概览") + " · 前 " + count + " 个应用",
-                compactChrome ? 15.5f : 16.5f, accent);
+        String titleText = battery
+                ? "估算耗电概览 · 前 " + appCount + " 个应用"
+                : "使用时长概览 · 系统与前 " + appCount + " 个应用";
+        TextView title = UiKit.medium(host, titleText, compactChrome ? 15.5f : 16.5f, accent);
         header.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         if (battery) header.addView(UiKit.badge(host, "估算值", UiKit.ORANGE, UiKit.ORANGE_BG));
         card.addView(header);
-        String subtitleText = (battery ? "柱高为估算耗电（按前台时长折算）" : "柱高为前台使用时长")
-                + (visible.size() > count
-                ? " · 其余 " + (visible.size() - count) + " 个应用见下方列表"
-                : " · 按从高到低排列");
+        String subtitleText;
+        if (battery) {
+            subtitleText = "柱高为估算耗电（按前台时长折算）"
+                    + (visible.size() > appCount
+                    ? " · 其余 " + (visible.size() - appCount) + " 个应用见下方列表"
+                    : " · 按从高到低排列");
+        } else {
+            subtitleText = "首柱为系统使用时间（同时使用只计一次）"
+                    + (visible.size() > appCount
+                    ? " · 其余 " + (visible.size() - appCount) + " 个应用见下方列表"
+                    : " · 应用按从高到低排列");
+        }
         card.addView(UiKit.text(host, subtitleText, 12.5f, UiKit.MUTED, false), margins(wrapWrap(), 0, 4, 0, 0));
 
         UsageBarChartView chart = new UsageBarChartView(host);
-        chart.setData(labels, values, valueLabels, accent);
-        chart.setContentDescription((battery ? "估算耗电柱状图：" : "使用时长柱状图：") + desc);
+        if (battery) chart.setData(labels, values, valueLabels, accent);
+        else chart.setData(labels, values, valueLabels, accent, 0, UiKit.ACCENT);
+        chart.setContentDescription((battery ? "估算耗电柱状图：" : "使用时长柱状图（首柱为系统使用时间）：") + desc);
         card.addView(chart, margins(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                 UiKit.dp(host, compactChrome ? 168 : 190)), 0, 8, 0, 0));
         return card;
@@ -2148,14 +3734,14 @@ public final class CleanerPanel extends LinearLayout {
         TextView usageView = UiKit.text(host, UsageScanner.formatDuration(entry.foregroundMs), 19, UiKit.GOLD, true);
         usageView.setGravity(Gravity.END);
         right.addView(usageView);
-        TextView shareView = UiKit.text(host, "占 " + usageShare(entry.foregroundMs, totalMs),
+        TextView shareView = UiKit.text(host, "占系统 " + usageShare(entry.foregroundMs, totalMs),
                 compactChrome ? 12.5f : 13.5f, UiKit.SECONDARY, false);
         shareView.setGravity(Gravity.END);
         right.addView(shareView, margins(wrapWrap(), 0, 3, 0, 0));
         card.addView(right);
 
         card.setContentDescription(stat.label + "，前台使用 " + UsageScanner.formatDuration(entry.foregroundMs)
-                + "，占总时长 " + usageShare(entry.foregroundMs, totalMs));
+                + "，占系统使用时间 " + usageShare(entry.foregroundMs, totalMs));
         card.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View view) { showUsageDetail(entry, stat); }
         });
@@ -2163,15 +3749,18 @@ public final class CleanerPanel extends LinearLayout {
     }
 
     private void showUsageDetail(final UsageScanner.UsageEntry entry, final AppStat stat) {
+        long systemMs = usageSnapshot != null ? usageSnapshot.systemUsageMs : 0L;
         StringBuilder msg = new StringBuilder();
         msg.append("包名  ").append(stat.packageName).append("\n");
         if (usageSnapshot != null && usageSnapshot.rangeLabel != null) {
             msg.append("统计周期  ").append(usageSnapshot.rangeLabel).append("\n");
         }
+        if (systemMs > 0L) msg.append("系统使用时间  ").append(UsageScanner.formatDuration(systemMs)).append("\n");
         msg.append("前台使用  ").append(UsageScanner.formatDuration(entry.foregroundMs)).append("\n");
+        if (systemMs > 0L) msg.append("占系统使用时间  ").append(usageShare(entry.foregroundMs, systemMs)).append("\n");
         if (entry.lastUsedTime > 0L) msg.append("最近使用  ").append(StorageScanner.formatTime(entry.lastUsedTime)).append("\n");
         if (stat.firstInstallTime > 0L) msg.append("安装时间  ").append(StorageScanner.formatTime(stat.firstInstallTime)).append("\n");
-        msg.append("\n使用时长来自系统 UsageStats，仅在本机读取，不保存、不上传。");
+        msg.append("\n使用时长来自系统活动事件；系统使用时间为各应用前台区间并集，多应用同时使用时只计一次。仅在本机读取，不保存、不上传。");
         AlertDialog dialog = new AlertDialog.Builder(host)
                 .setTitle(stat.label)
                 .setMessage(msg.toString())
@@ -2247,6 +3836,10 @@ public final class CleanerPanel extends LinearLayout {
         if (usageSnapshot != null && usageSnapshot.rangeLabel != null) {
             msg.append("统计周期  ").append(usageSnapshot.rangeLabel).append("\n");
         }
+        if (usageSnapshot != null && usageSnapshot.systemUsageMs > 0L) {
+            msg.append("系统使用时间  ").append(UsageScanner.formatDuration(usageSnapshot.systemUsageMs))
+                    .append("（多应用同时使用只计一次）\n");
+        }
         msg.append("估算耗电  ≈ ").append(UsageScanner.formatMah(entry.estimatedMah)).append("（按前台时长估算）\n");
         msg.append("前台使用  ").append(UsageScanner.formatDuration(entry.foregroundMs)).append("\n");
         msg.append("估算基准  350 mAh / 小时\n");
@@ -2267,22 +3860,29 @@ public final class CleanerPanel extends LinearLayout {
     }
 
     private void startUsageScan(int period) {
-        startUsageScan(period, -1);
+        startUsageScan(period, -1, -1);
     }
 
-    private void startUsageScan(int period, int slotHour) {
+    private void startUsageScan(int period, int startUnit, int endUnit) {
         usagePeriod = period;
-        usageSlotHour = period == USAGE_PERIOD_DAY ? slotHour : -1;
+        if (period == USAGE_PERIOD_HOUR) {
+            usageRangeStart = -1;
+            usageRangeEnd = -1;
+        } else {
+            usageRangeStart = startUnit;
+            usageRangeEnd = endUnit;
+        }
         if (!usageGranted || executor == null) return;
         usageLoading = true;
         usageSnapshot = null;
         final int generation = ++usageGeneration;
         final int scanPeriod = period;
-        final int scanSlot = usageSlotHour;
+        final int scanStart = usageRangeStart;
+        final int scanEnd = usageRangeEnd;
         final Context appContext = host.getApplicationContext();
         executor.execute(new Runnable() {
             @Override public void run() {
-                final UsageScanner.UsageSnapshot snapshot = UsageScanner.scanUsage(appContext, scanPeriod, scanSlot);
+                final UsageScanner.UsageSnapshot snapshot = UsageScanner.scanUsage(appContext, scanPeriod, scanStart, scanEnd);
                 mainHandler.post(new Runnable() {
                     @Override public void run() {
                         if (!isActive() || generation != usageGeneration) return;
@@ -2299,6 +3899,7 @@ public final class CleanerPanel extends LinearLayout {
     private FilePage buildFilePage(int kind) {
         final FilePage page = new FilePage();
         page.kind = kind;
+        page.viewMode = supportsFolderView(kind) ? VIEW_FOLDERS : VIEW_ALL;
         final int accent = fileAccent(kind);
         LinearLayout root = new LinearLayout(host);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -2322,10 +3923,17 @@ public final class CleanerPanel extends LinearLayout {
         page.selectAllButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View view) {
                 if (scanResult == null) return;
-                List<FileItem> items = scanResult.listFor(kind);
+                List<FileItem> items = page.items;
                 Set<String> selected = selectedSet(kind);
-                if (!items.isEmpty() && selected.size() == items.size()) selected.clear();
-                else for (FileItem item : items) selected.add(item.path);
+                boolean all = !items.isEmpty();
+                for (FileItem item : items) {
+                    if (!selected.contains(item.path)) { all = false; break; }
+                }
+                if (all) {
+                    for (FileItem item : items) selected.remove(item.path);
+                } else {
+                    for (FileItem item : items) selected.add(item.path);
+                }
                 updateFilePage(kind);
             }
         });
@@ -2333,6 +3941,12 @@ public final class CleanerPanel extends LinearLayout {
         root.addView(heading);
         page.permissionBanner = permissionBanner(true);
         root.addView(page.permissionBanner, margins(matchWrap(), 0, 10, 0, 0));
+        if (supportsFolderView(kind)) {
+            page.viewSwitchRow = buildFileViewSwitch(page, kind, accent);
+            root.addView(page.viewSwitchRow, margins(matchWrap(), 0, 2, 0, 0));
+        }
+        page.toolbar = buildFileToolbar(page, kind, accent);
+        root.addView(page.toolbar, margins(matchWrap(), 0, 4, 0, 4));
 
         LinearLayout body = new LinearLayout(host);
         body.setOrientation(LinearLayout.HORIZONTAL);
@@ -2341,7 +3955,7 @@ public final class CleanerPanel extends LinearLayout {
         left.setOrientation(LinearLayout.VERTICAL);
 
         FrameLayout listArea = new FrameLayout(host);
-        GridView grid = new GridView(host);
+        GridView grid = createGrid();
         grid.setNumColumns(listColumns);
         grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
         grid.setColumnWidth(1);
@@ -2362,11 +3976,16 @@ public final class CleanerPanel extends LinearLayout {
         listArea.addView(empty, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         grid.setEmptyView(empty);
-        page.adapter = new FilesAdapter(kind);
+        page.adapter = new FilesAdapter(page, kind);
         grid.setAdapter(page.adapter);
         grid.setOnItemClickListener(new AdapterView.OnItemClickListener() {
             @Override public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
-                FileItem item = (FileItem) page.adapter.getItem(position);
+                Object clicked = page.adapter.getItem(position);
+                if (clicked instanceof FolderEntry) {
+                    enterFolder(kind, ((FolderEntry) clicked).path);
+                    return;
+                }
+                FileItem item = (FileItem) clicked;
                 if (splitInspector) {
                     focusedFilePaths[kind - 1] = item.path;
                     updateFilePage(kind);
@@ -2409,19 +4028,39 @@ public final class CleanerPanel extends LinearLayout {
     }
 
     private int fileAccent(int kind) {
-        return kind == StorageScanner.KIND_APK ? UiKit.ORANGE : kind == StorageScanner.KIND_VIDEO ? UiKit.PURPLE : UiKit.RED;
+        if (kind == StorageScanner.KIND_APK) return UiKit.ORANGE;
+        if (kind == StorageScanner.KIND_VIDEO) return UiKit.PURPLE;
+        if (kind == StorageScanner.KIND_IMAGE) return UiKit.IMAGE;
+        if (kind == StorageScanner.KIND_MUSIC) return UiKit.MUSIC;
+        return UiKit.RED;
     }
 
     private int fileBackground(int kind) {
-        return kind == StorageScanner.KIND_APK ? UiKit.ORANGE_BG : kind == StorageScanner.KIND_VIDEO ? UiKit.PURPLE_BG : UiKit.RED_BG;
+        if (kind == StorageScanner.KIND_APK) return UiKit.ORANGE_BG;
+        if (kind == StorageScanner.KIND_VIDEO) return UiKit.PURPLE_BG;
+        if (kind == StorageScanner.KIND_IMAGE) return UiKit.IMAGE_BG;
+        if (kind == StorageScanner.KIND_MUSIC) return UiKit.MUSIC_BG;
+        return UiKit.RED_BG;
     }
 
     private String fileGlyph(int kind) {
-        return kind == StorageScanner.KIND_APK ? "APK" : kind == StorageScanner.KIND_VIDEO ? "影" : "大";
+        if (kind == StorageScanner.KIND_APK) return "APK";
+        if (kind == StorageScanner.KIND_VIDEO) return "影";
+        if (kind == StorageScanner.KIND_IMAGE) return "图";
+        if (kind == StorageScanner.KIND_MUSIC) return "乐";
+        return "大";
+    }
+
+    private String fileTypeName(int kind) {
+        if (kind == StorageScanner.KIND_APK) return "安装包";
+        if (kind == StorageScanner.KIND_VIDEO) return "视频";
+        if (kind == StorageScanner.KIND_IMAGE) return "图片";
+        if (kind == StorageScanner.KIND_MUSIC) return "音乐";
+        return "其他大文件";
     }
 
     private View buildFileInspector(FilePage page, int accent) {
-        ScrollView scroll = new ScrollView(host);
+        ScrollView scroll = createScroll();
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -2461,7 +4100,18 @@ public final class CleanerPanel extends LinearLayout {
         top.addView(badge, badgeLp);
         col.addView(top);
 
-        col.addView(UiKit.text(host, "文件大小", 11.5f, UiKit.MUTED, true), margins(wrapWrap(), 0, 14, 0, 0));
+        FrameLayout previewWrap = new FrameLayout(host);
+        previewWrap.setVisibility(View.GONE);
+        ImageView preview = new ImageView(host);
+        preview.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        preview.setBackground(UiKit.rounded(UiKit.CARD_ALT, 16, host));
+        preview.setClipToOutline(true);
+        previewWrap.addView(preview, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        col.addView(previewWrap, margins(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, UiKit.dp(host, compactChrome ? 140 : 176)), 0, 12, 0, 0));
+
+        col.addView(UiKit.text(host, "文件大小", 11.5f, UiKit.MUTED, true), margins(wrapWrap(), 0, 12, 0, 0));
         TextView size = UiKit.text(host, "—", 31, accent, true);
         col.addView(size, margins(wrapWrap(), 0, 1, 0, 0));
 
@@ -2527,29 +4177,44 @@ public final class CleanerPanel extends LinearLayout {
         page.insPath = path;
         page.insNote = note;
         page.insDelete = delete;
+        page.insPreviewWrap = previewWrap;
+        page.insPreview = preview;
         return scroll;
     }
 
     private final class FilesAdapter extends BaseAdapter {
+        private final FilePage page;
         private final int kind;
         private final float density;
 
-        FilesAdapter(int kind) {
+        FilesAdapter(FilePage page, int kind) {
+            this.page = page;
             this.kind = kind;
             this.density = getResources().getDisplayMetrics().density;
         }
 
+        private boolean isFolderList() {
+            return supportsFolderView(kind) && page.viewMode == VIEW_FOLDERS;
+        }
+
+        @Override public int getViewTypeCount() { return 2; }
+
+        @Override public int getItemViewType(int position) { return isFolderList() ? 0 : 1; }
+
         @Override public int getCount() {
-            return scanResult == null ? 0 : scanResult.listFor(kind).size();
+            if (isFolderList()) return page.folders.size();
+            return page.items == null ? 0 : page.items.size();
         }
 
         @Override public Object getItem(int position) {
-            return scanResult.listFor(kind).get(position);
+            if (isFolderList()) return page.folders.get(position);
+            return page.items.get(position);
         }
 
         @Override public long getItemId(int position) { return position; }
 
         @Override public View getView(int position, View convertView, ViewGroup parent) {
+            if (isFolderList()) return buildFolderView(position);
             final FileHolder holder;
             LinearLayout outer;
             int checkSize = UiKit.dp(host, compactChrome ? 48 : 52);
@@ -2567,7 +4232,16 @@ public final class CleanerPanel extends LinearLayout {
                 card.addView(holder.check, new LinearLayout.LayoutParams(checkSize, checkSize));
                 holder.badge = UiKit.medium(host, "", listColumns > 1 ? 12.5f : 13.5f, UiKit.TEXT);
                 holder.badge.setGravity(Gravity.CENTER);
-                card.addView(holder.badge, new LinearLayout.LayoutParams(badgeSize, badgeSize));
+                FrameLayout iconBox = new FrameLayout(host);
+                iconBox.addView(holder.badge, new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                holder.thumb = new ImageView(host);
+                holder.thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                holder.thumb.setClipToOutline(true);
+                holder.thumb.setVisibility(View.GONE);
+                iconBox.addView(holder.thumb, new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                card.addView(iconBox, new LinearLayout.LayoutParams(badgeSize, badgeSize));
                 LinearLayout middle = new LinearLayout(host);
                 middle.setOrientation(LinearLayout.VERTICAL);
                 holder.name = UiKit.medium(host, "", listColumns > 1 ? 15.5f : 16.5f, UiKit.TEXT);
@@ -2606,6 +4280,14 @@ public final class CleanerPanel extends LinearLayout {
             holder.badge.setText(fileGlyph(kind));
             holder.badge.setTextColor(accent);
             holder.badge.setBackground(UiKit.rounded(bg, 11, host));
+            if (kind == StorageScanner.KIND_IMAGE) {
+                holder.thumb.setBackground(UiKit.rounded(bg, 11, host));
+                bindThumb(holder.thumb, item.path);
+            } else {
+                holder.thumb.setTag(null);
+                holder.thumb.setImageDrawable(null);
+                holder.thumb.setVisibility(View.GONE);
+            }
             holder.name.setText(item.name);
             String locationAndDetail = shortenPath(item.parent);
             if (kind == StorageScanner.KIND_APK) {
@@ -2656,10 +4338,55 @@ public final class CleanerPanel extends LinearLayout {
             return outer;
         }
 
+        private View buildFolderView(int position) {
+            final FolderEntry folder = page.folders.get(position);
+            final int accent = fileAccent(kind);
+            LinearLayout outer = new LinearLayout(host);
+            outer.setOrientation(LinearLayout.VERTICAL);
+            outer.setPadding(0, UiKit.dp(host, 2), 0, UiKit.dp(host, compactChrome ? 5 : 7));
+            LinearLayout card = UiKit.row(host);
+            card.setBackground(UiKit.rippleOutlined(UiKit.CARD, UiKit.STROKE, 15, host));
+            card.setPadding(UiKit.dp(host, 14), UiKit.dp(host, 9), UiKit.dp(host, 16), UiKit.dp(host, 9));
+            card.setMinimumHeight(UiKit.dp(host, 64));
+            card.setClickable(true);
+            card.setFocusable(true);
+            int badgeSize = UiKit.dp(host, compactChrome ? 44 : 48);
+            TextView glyph = UiKit.medium(host, "夹", 15.5f, accent);
+            glyph.setGravity(Gravity.CENTER);
+            glyph.setBackground(UiKit.rounded(UiKit.alpha(accent, 44), 12, host));
+            card.addView(glyph, new LinearLayout.LayoutParams(badgeSize, badgeSize));
+            LinearLayout middle = new LinearLayout(host);
+            middle.setOrientation(LinearLayout.VERTICAL);
+            TextView name = UiKit.medium(host, folder.display, compactChrome ? 16f : 17f, UiKit.TEXT);
+            name.setMaxLines(1);
+            name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            middle.addView(name);
+            String meta = folder.count + " 个文件";
+            TextView metaView = UiKit.text(host, meta, compactChrome ? 12.5f : 13f, UiKit.SECONDARY, false);
+            metaView.setMaxLines(1);
+            middle.addView(metaView, margins(wrapWrap(), 0, 3, 0, 0));
+            card.addView(middle, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 12, 0, 10, 0));
+            TextView sizeView = UiKit.text(host, StorageScanner.formatBytes(folder.totalBytes),
+                    compactChrome ? 17f : 18.5f, accent, true);
+            sizeView.setGravity(Gravity.END);
+            card.addView(sizeView);
+            TextView arrow = UiKit.medium(host, "›", 22, UiKit.MUTED);
+            arrow.setGravity(Gravity.CENTER);
+            card.addView(arrow, margins(wrapWrap(), 8, 0, 0, 0));
+            card.setContentDescription("文件夹 " + folder.display + "，" + meta + "，" + StorageScanner.formatBytes(folder.totalBytes) + "，点按进入");
+            card.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { enterFolder(kind, folder.path); }
+            });
+            outer.addView(card, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+            return outer;
+        }
+
         private final class FileHolder {
             LinearLayout card;
             UiKit.CheckView check;
             TextView badge;
+            ImageView thumb;
             TextView name;
             TextView parent;
             TextView size;
@@ -2670,21 +4397,59 @@ public final class CleanerPanel extends LinearLayout {
     private Set<String> selectedSet(int kind) {
         if (kind == StorageScanner.KIND_APK) return selectedApkPaths;
         if (kind == StorageScanner.KIND_VIDEO) return selectedVideoPaths;
+        if (kind == StorageScanner.KIND_IMAGE) return selectedImagePaths;
+        if (kind == StorageScanner.KIND_MUSIC) return selectedMusicPaths;
         return selectedOtherPaths;
     }
 
     private void clearSelections() {
         selectedApkPaths.clear();
         selectedVideoPaths.clear();
+        selectedImagePaths.clear();
+        selectedMusicPaths.clear();
         selectedOtherPaths.clear();
     }
 
     private void updateFilePage(int kind) {
-        if (kind < 1 || kind > 3) return;
+        if (kind < 1 || kind > StorageScanner.KIND_OTHER) return;
         final FilePage page = filePages[kind - 1];
         if (page == null) return;
         page.permissionBanner.setVisibility(allFilesGranted ? View.GONE : View.VISIBLE);
-        List<FileItem> items = scanResult == null ? Collections.<FileItem>emptyList() : scanResult.listFor(kind);
+        final boolean folderKind = supportsFolderView(kind);
+        if (!folderKind) page.viewMode = VIEW_ALL;
+        List<FileItem> allSorted = sortedFileItems(kind);
+        if (folderKind) {
+            page.folders.clear();
+            page.folders.addAll(buildFileFolders(allSorted));
+        }
+        List<FileItem> items = allSorted;
+        if (folderKind && page.viewMode == VIEW_FOLDER_FILES) {
+            ArrayList<FileItem> filtered = new ArrayList<>();
+            if (page.currentFolder != null) {
+                for (FileItem item : allSorted) {
+                    if (page.currentFolder.equals(item.parent)) filtered.add(item);
+                }
+            }
+            if (page.currentFolder == null || (filtered.isEmpty() && allFilesGranted && scanResult != null)) {
+                // Folder vanished (e.g. everything inside was deleted) → go back to the folder list.
+                page.viewMode = VIEW_FOLDERS;
+                page.currentFolder = null;
+                items = allSorted;
+            } else {
+                items = filtered;
+            }
+        }
+        boolean folderListMode = folderKind && page.viewMode == VIEW_FOLDERS;
+        page.items = folderListMode ? allSorted : items;
+        if (page.grid != null) {
+            try { page.grid.setNumColumns(folderListMode ? 1 : listColumns); } catch (Throwable ignored) {}
+        }
+        if (page.toolbar != null) page.toolbar.setVisibility(folderListMode ? View.GONE : View.VISIBLE);
+        if (page.viewSwitchRow != null) {
+            page.viewSwitchRow.setVisibility(View.VISIBLE);
+            applyFileViewSwitchUi(page, kind, fileAccent(kind));
+        }
+        applyFileSortUi(page, kind);
         if (!allFilesGranted) {
             page.summary.setText("等待文件访问权限 · 授权后自动开始扫描");
             page.empty.setText("需要『所有文件访问』权限\n授权后将在本机扫描共享存储");
@@ -2694,29 +4459,398 @@ public final class CleanerPanel extends LinearLayout {
         } else if (scanResult == null) {
             page.summary.setText("尚未扫描");
             page.empty.setText("点右上角『重新扫描』开始");
+        } else if (folderListMode) {
+            page.summary.setText("共 " + page.folders.size() + " 个文件夹 · " + allSorted.size() + " "
+                    + FILE_UNITS[kind - 1] + " · 合计 " + StorageScanner.formatBytes(scanResult.totalBytes(kind)));
+            page.empty.setText(folderKindEmptyText(kind));
+        } else if (folderKind && page.viewMode == VIEW_FOLDER_FILES) {
+            long folderBytes = 0L;
+            for (FileItem item : items) folderBytes += item.size;
+            page.summary.setText("文件夹 " + shortenPath(page.currentFolder) + " · " + items.size() + " "
+                    + FILE_UNITS[kind - 1] + " · 合计 " + StorageScanner.formatBytes(folderBytes));
+            page.empty.setText(folderKindEmptyText(kind));
         } else {
             page.summary.setText("共 " + items.size() + " " + FILE_UNITS[kind - 1]
                     + "  ·  合计 " + StorageScanner.formatBytes(scanResult.totalBytes(kind)));
-            if (kind == StorageScanner.KIND_APK) page.empty.setText("没有发现 .apk / .apks / .xapk 文件");
-            else if (kind == StorageScanner.KIND_VIDEO) page.empty.setText("没有发现常见格式的视频文件");
-            else page.empty.setText("没有发现 ≥50 MiB 的其他文件");
+            page.empty.setText(folderKindEmptyText(kind));
         }
         Set<String> selected = selectedSet(kind);
         int count = 0;
         long bytes = 0;
-        for (FileItem item : items) {
+        for (FileItem item : allSorted) {
             if (selected.contains(item.path)) { count++; bytes += item.size; }
         }
-        boolean canSelect = allFilesGranted && scanResult != null && !items.isEmpty();
+        boolean canSelect = allFilesGranted && scanResult != null && !allSorted.isEmpty() && !folderListMode;
         boolean showBar = canSelect && count > 0;
         page.actionBar.setVisibility(showBar ? View.VISIBLE : View.GONE);
         page.selectAllButton.setVisibility(canSelect ? View.VISIBLE : View.GONE);
         page.selectedLabel.setText("已选 " + count + " 项  ·  " + StorageScanner.formatBytes(bytes));
-        page.selectAllButton.setText(!items.isEmpty() && count == items.size() ? "取消全选" : "全选");
+        boolean allDisplayedSelected = !items.isEmpty();
+        for (FileItem item : items) {
+            if (!selected.contains(item.path)) { allDisplayedSelected = false; break; }
+        }
+        page.selectAllButton.setText(allDisplayedSelected ? "取消全选" : "全选");
         page.deleteButton.setAlpha(count > 0 ? 1f : 0.38f);
         page.deleteButton.setEnabled(count > 0);
+        updateFileQuickHint(kind);
         page.adapter.notifyDataSetChanged();
-        updateFileInspector(page, kind, items);
+        updateFileInspector(page, kind, folderListMode ? Collections.<FileItem>emptyList() : items);
+    }
+
+    private static String folderKindEmptyText(int kind) {
+        if (kind == StorageScanner.KIND_APK) return "没有发现 .apk / .apks / .xapk 文件";
+        if (kind == StorageScanner.KIND_VIDEO) return "没有发现常见格式的视频文件";
+        if (kind == StorageScanner.KIND_IMAGE) return "没有发现常见格式的图片文件";
+        if (kind == StorageScanner.KIND_MUSIC) return "没有发现常见格式的音频文件";
+        return "没有发现 ≥50 MiB 的其他文件";
+    }
+
+    private List<FileItem> sortedFileItems(int kind) {
+        ArrayList<FileItem> copy = new ArrayList<>();
+        if (scanResult != null) copy.addAll(scanResult.listFor(kind));
+        final int mode = fileSortMode;
+        final boolean asc = fileSortAscending;
+        Collections.sort(copy, new Comparator<FileItem>() {
+            @Override public int compare(FileItem a, FileItem b) {
+                int c;
+                if (mode == FILE_SORT_NAME) {
+                    c = a.name.compareToIgnoreCase(b.name);
+                } else if (mode == FILE_SORT_TYPE) {
+                    c = fileExtension(a.name).compareToIgnoreCase(fileExtension(b.name));
+                    if (c == 0) c = a.name.compareToIgnoreCase(b.name);
+                } else {
+                    c = Long.compare(a.size, b.size);
+                    if (c == 0) c = a.name.compareToIgnoreCase(b.name);
+                }
+                return asc ? c : -c;
+            }
+        });
+        return copy;
+    }
+
+    private static String fileExtension(String name) {
+        if (name == null) return "";
+        int dot = name.lastIndexOf('.');
+        if (dot < 0 || dot == name.length() - 1) return "";
+        return name.substring(dot + 1).toLowerCase(Locale.ROOT);
+    }
+
+    private boolean supportsFolderView(int kind) {
+        return kind == StorageScanner.KIND_VIDEO || kind == StorageScanner.KIND_IMAGE || kind == StorageScanner.KIND_MUSIC;
+    }
+
+    private ArrayList<FolderEntry> buildFileFolders(List<FileItem> allItems) {
+        java.util.LinkedHashMap<String, FolderEntry> map = new java.util.LinkedHashMap<>();
+        for (FileItem item : allItems) {
+            String parent = item.parent == null ? "" : item.parent;
+            FolderEntry entry = map.get(parent);
+            if (entry == null) {
+                entry = new FolderEntry();
+                entry.path = parent;
+                entry.display = shortenPath(parent);
+                map.put(parent, entry);
+            }
+            entry.count++;
+            entry.totalBytes += item.size;
+        }
+        ArrayList<FolderEntry> folders = new ArrayList<>(map.values());
+        Collections.sort(folders, new Comparator<FolderEntry>() {
+            @Override public int compare(FolderEntry a, FolderEntry b) {
+                int c = Long.compare(b.totalBytes, a.totalBytes);
+                if (c != 0) return c;
+                return a.display.compareToIgnoreCase(b.display);
+            }
+        });
+        return folders;
+    }
+
+    private void enterFolder(int kind, String folderPath) {
+        FilePage page = filePages[kind - 1];
+        if (page == null || folderPath == null) return;
+        if (page.viewMode == VIEW_FOLDER_FILES && folderPath.equals(page.currentFolder)) return;
+        page.currentFolder = folderPath;
+        page.viewMode = VIEW_FOLDER_FILES;
+        updateFilePage(kind);
+    }
+
+    private LinearLayout buildFileViewSwitch(final FilePage page, final int kind, final int accent) {
+        LinearLayout row = UiKit.row(host);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        page.folderBack = fileChip("‹ 返回文件夹", accent);
+        page.folderBack.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                page.currentFolder = null;
+                page.viewMode = VIEW_FOLDERS;
+                updateFilePage(kind);
+            }
+        });
+        page.folderCrumb = UiKit.text(host, "", compactChrome ? 13f : 13.5f, UiKit.SECONDARY, false);
+        page.folderCrumb.setMaxLines(1);
+        page.folderCrumb.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        page.viewFolderChip = fileChip("按文件夹", accent);
+        page.viewFolderChip.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (page.viewMode == VIEW_FOLDERS) return;
+                page.currentFolder = null;
+                page.viewMode = VIEW_FOLDERS;
+                updateFilePage(kind);
+            }
+        });
+        page.viewAllChip = fileChip("全部展示", accent);
+        page.viewAllChip.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (page.viewMode == VIEW_ALL) {
+                    page.currentFolder = null;
+                    page.viewMode = VIEW_FOLDERS;
+                } else {
+                    page.viewMode = VIEW_ALL;
+                }
+                updateFilePage(kind);
+            }
+        });
+        row.addView(page.folderBack, margins(wrapWrap(), 0, 0, 8, 0));
+        row.addView(page.folderCrumb, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 2, 0, 10, 0));
+        row.addView(page.viewFolderChip);
+        row.addView(page.viewAllChip, margins(wrapWrap(), 8, 0, 0, 0));
+        return row;
+    }
+
+    private void applyFileViewSwitchUi(FilePage page, int kind, int accent) {
+        boolean folderList = page.viewMode == VIEW_FOLDERS;
+        if (page.folderBack != null) {
+            page.folderBack.setVisibility(page.viewMode == VIEW_FOLDER_FILES ? View.VISIBLE : View.GONE);
+        }
+        if (page.folderCrumb != null) {
+            if (page.viewMode == VIEW_FOLDER_FILES && page.currentFolder != null) {
+                page.folderCrumb.setText(shortenPath(page.currentFolder));
+            } else if (folderList) {
+                page.folderCrumb.setText("先按文件夹浏览，点按文件夹进入");
+            } else {
+                page.folderCrumb.setText("全部展示 · " + FILE_TITLES[kind - 1]);
+            }
+        }
+        if (page.viewFolderChip != null) {
+            styleFileChip(page.viewFolderChip, folderList, accent);
+            page.viewFolderChip.setContentDescription("按文件夹浏览" + (folderList ? "，当前视图" : ""));
+        }
+        if (page.viewAllChip != null) {
+            styleFileChip(page.viewAllChip, page.viewMode == VIEW_ALL, accent);
+            page.viewAllChip.setContentDescription("全部展示" + (page.viewMode == VIEW_ALL ? "，当前视图" : ""));
+        }
+    }
+
+    private LinearLayout buildFileToolbar(final FilePage page, final int kind, final int accent) {
+        LinearLayout wrap = new LinearLayout(host);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setBackground(UiKit.outlined(UiKit.CARD, UiKit.STROKE, 16, 1, host));
+        wrap.setPadding(UiKit.dp(host, 14), UiKit.dp(host, 9), UiKit.dp(host, 14), UiKit.dp(host, 9));
+
+        LinearLayout sortRow = UiKit.row(host);
+        sortRow.setGravity(Gravity.CENTER_VERTICAL);
+        sortRow.addView(UiKit.medium(host, "排序", compactChrome ? 14f : 14.5f, UiKit.TEXT));
+        page.sortSize = fileChip("大小", accent);
+        page.sortName = fileChip("名称", accent);
+        page.sortType = fileChip("类型", accent);
+        page.sortDir = fileChip("降序 ↓", accent);
+        page.sortSize.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { switchFileSort(kind, FILE_SORT_SIZE); }
+        });
+        page.sortName.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { switchFileSort(kind, FILE_SORT_NAME); }
+        });
+        page.sortType.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { switchFileSort(kind, FILE_SORT_TYPE); }
+        });
+        page.sortDir.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                fileSortAscending = !fileSortAscending;
+                refreshFileSort(kind);
+            }
+        });
+        sortRow.addView(page.sortSize, margins(wrapWrap(), 10, 0, 0, 0));
+        sortRow.addView(page.sortName, margins(wrapWrap(), 8, 0, 0, 0));
+        sortRow.addView(page.sortType, margins(wrapWrap(), 8, 0, 0, 0));
+        sortRow.addView(page.sortDir, margins(wrapWrap(), 8, 0, 0, 0));
+        sortRow.addView(new View(host), new LinearLayout.LayoutParams(0, 1, 1));
+        sortRow.addView(UiKit.text(host, "按" + fileTypeName(kind) + "属性排序", compactChrome ? 12f : 12.5f, UiKit.MUTED, false));
+        wrap.addView(sortRow);
+
+        LinearLayout quickRow = UiKit.row(host);
+        quickRow.setGravity(Gravity.CENTER_VERTICAL);
+        quickRow.addView(UiKit.medium(host, "快速选择", compactChrome ? 14f : 14.5f, UiKit.TEXT));
+        quickRow.addView(UiKit.text(host, "≥", 15f, UiKit.SECONDARY, false), margins(wrapWrap(), 10, 0, 0, 0));
+        page.quickInput = new EditText(host);
+        page.quickInput.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        page.quickInput.setText(String.valueOf(defaultQuickMb(kind)));
+        page.quickInput.setSelectAllOnFocus(true);
+        page.quickInput.setTextSize(15f);
+        page.quickInput.setTextColor(UiKit.TEXT);
+        page.quickInput.setGravity(Gravity.CENTER);
+        page.quickInput.setSingleLine(true);
+        page.quickInput.setPadding(UiKit.dp(host, 6), 0, UiKit.dp(host, 6), 0);
+        page.quickInput.setBackground(UiKit.outlined(UiKit.CARD_ALT, UiKit.STROKE, 10, 1, host));
+        page.quickInput.setMinHeight(UiKit.dp(host, 44));
+        page.quickInput.setContentDescription("快速选择的大小阈值，单位 MB");
+        LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(UiKit.dp(host, compactChrome ? 74 : 90), UiKit.dp(host, 44));
+        inputLp.leftMargin = UiKit.dp(host, 6);
+        quickRow.addView(page.quickInput, inputLp);
+        quickRow.addView(UiKit.text(host, "MB", 14f, UiKit.SECONDARY, false), margins(wrapWrap(), 6, 0, 0, 0));
+        page.quickButton = fileSortButton("选中 ≥ 阈值", accent);
+        page.quickButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { quickSelectAbove(kind, page); }
+        });
+        quickRow.addView(page.quickButton, margins(wrapWrap(), 10, 0, 0, 0));
+        page.quickInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) {
+                FilePage p = filePages[kind - 1];
+                if (p != null) updateFileQuickHint(kind);
+            }
+        });
+        page.quickHint = UiKit.text(host, "", compactChrome ? 12f : 12.5f, UiKit.MUTED, false);
+        page.quickHint.setMaxLines(1);
+        page.quickHint.setEllipsize(TextUtils.TruncateAt.END);
+        quickRow.addView(page.quickHint, margins(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1), 10, 0, 0, 0));
+        wrap.addView(quickRow, margins(matchWrap(), 0, 8, 0, 0));
+        return wrap;
+    }
+
+    private TextView fileChip(String text, int accent) {
+        TextView chip = UiKit.outlineButton(host, text, UiKit.SECONDARY, UiKit.STROKE);
+        chip.setTextSize(14f);
+        chip.setMinHeight(UiKit.dp(host, 44));
+        chip.setMinWidth(UiKit.dp(host, 74));
+        chip.setGravity(Gravity.CENTER);
+        chip.setPadding(UiKit.dp(host, 14), UiKit.dp(host, 6), UiKit.dp(host, 14), UiKit.dp(host, 6));
+        return chip;
+    }
+
+    private TextView fileSortButton(String text, int accent) {
+        TextView button = UiKit.outlineButton(host, text, accent, UiKit.alpha(accent, 190));
+        button.setTextSize(14f);
+        button.setMinHeight(UiKit.dp(host, 44));
+        button.setGravity(Gravity.CENTER);
+        button.setPadding(UiKit.dp(host, 16), UiKit.dp(host, 6), UiKit.dp(host, 16), UiKit.dp(host, 6));
+        return button;
+    }
+
+    private void switchFileSort(int kind, int mode) {
+        if (fileSortMode == mode) return;
+        fileSortMode = mode;
+        fileSortAscending = mode != FILE_SORT_SIZE;
+        refreshFileSort(kind);
+    }
+
+    private void refreshFileSort(int kind) {
+        FilePage page = filePages[kind - 1];
+        if (page == null) return;
+        applyFileSortUi(page, kind);
+        page.items = sortedFileItems(kind);
+        page.adapter.notifyDataSetChanged();
+        updateFileInspector(page, kind, page.items);
+        if (scanResult != null) {
+            // keep summary / counts unchanged, only ordering changes
+            updateFileQuickHint(kind);
+        }
+    }
+
+    private void applyFileSortUi(final FilePage page, final int kind) {
+        int accent = fileAccent(kind);
+        styleFileChip(page.sortSize, fileSortMode == FILE_SORT_SIZE, accent);
+        styleFileChip(page.sortName, fileSortMode == FILE_SORT_NAME, accent);
+        styleFileChip(page.sortType, fileSortMode == FILE_SORT_TYPE, accent);
+        if (page.sortDir != null) {
+            page.sortDir.setText(fileSortAscending ? "升序 ↑" : "降序 ↓");
+            styleFileChip(page.sortDir, true, accent);
+            page.sortDir.setContentDescription("当前" + (fileSortAscending ? "升序" : "降序") + "，点击切换排序方向");
+        }
+        int[] modes = {FILE_SORT_SIZE, FILE_SORT_NAME, FILE_SORT_TYPE};
+        String[] names = {"大小", "名称", "类型"};
+        TextView[] chips = {page.sortSize, page.sortName, page.sortType};
+        for (int i = 0; i < chips.length; i++) {
+            if (chips[i] != null) {
+                chips[i].setContentDescription("按" + names[i] + "排序" + (fileSortMode == modes[i] ? "，当前选中" : ""));
+            }
+        }
+    }
+
+    private void styleFileChip(TextView chip, boolean selected, int accent) {
+        if (chip == null) return;
+        chip.setTextColor(selected ? accent : UiKit.SECONDARY);
+        chip.setBackground(selected
+                ? UiKit.ripple(UiKit.alpha(accent, 52), 22, host)
+                : UiKit.rippleOutlined(UiKit.CARD_ALT, UiKit.STROKE, 22, host));
+    }
+
+    private int defaultQuickMb(int kind) {
+        if (kind == StorageScanner.KIND_VIDEO) return 500;
+        if (kind == StorageScanner.KIND_IMAGE || kind == StorageScanner.KIND_MUSIC) return 1;
+        return DEFAULT_QUICK_MB;
+    }
+
+    private double parseQuickMb(FilePage page) {        if (page == null || page.quickInput == null) return -1d;
+        try {
+            String raw = page.quickInput.getText() == null ? "" : page.quickInput.getText().toString().trim();
+            if (raw.isEmpty()) return -1d;
+            double mb = Double.parseDouble(raw);
+            return mb > 0d && mb < 1024d * 1024d ? mb : -1d;
+        } catch (Throwable ignored) {
+            return -1d;
+        }
+    }
+
+    private void updateFileQuickHint(int kind) {
+        final FilePage page = filePages[kind - 1];
+        if (page == null || page.quickHint == null) return;
+        double mb = parseQuickMb(page);
+        if (mb <= 0d) {
+            page.quickHint.setText("请输入大于 0 的 MB 数值");
+            page.quickButton.setAlpha(0.45f);
+            return;
+        }
+        page.quickButton.setAlpha(1f);
+        long threshold = (long) (mb * 1024d * 1024d);
+        int count = 0;
+        long bytes = 0;
+        for (FileItem item : page.items) {
+            if (item.size >= threshold) {
+                count++;
+                bytes += item.size;
+            }
+        }
+        String value = mb == Math.floor(mb) ? String.valueOf((long) mb) : String.valueOf(mb);
+        page.quickHint.setText(count == 0
+                ? "≥ " + value + " MB：暂无符合条件"
+                : "≥ " + value + " MB：" + count + " 个 · " + StorageScanner.formatBytes(bytes));
+        page.quickButton.setContentDescription("选中所有不小于 " + value + " MB 的文件，共 " + count + " 个");
+    }
+
+    private void quickSelectAbove(int kind, final FilePage page) {
+        if (!allFilesGranted || scanResult == null) return;
+        double mb = parseQuickMb(page);
+        if (mb <= 0d) {
+            Toast.makeText(host, "请输入大于 0 的 MB 数值", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        long threshold = (long) (mb * 1024d * 1024d);
+        ArrayList<String> matched = new ArrayList<>();
+        for (FileItem item : page.items) {
+            if (item.size >= threshold) matched.add(item.path);
+        }
+        if (matched.isEmpty()) {
+            Toast.makeText(host, "没有 ≥ " + (mb == Math.floor(mb) ? String.valueOf((long) mb) : String.valueOf(mb)) + " MB 的文件", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Set<String> selected = selectedSet(kind);
+        boolean allSelected = selected.containsAll(matched) && selected.size() == matched.size();
+        if (allSelected) {
+            selected.removeAll(matched);
+        } else {
+            selected.clear();
+            selected.addAll(matched);
+        }
+        updateFilePage(kind);
     }
 
     private FileItem findFocusedFile(int kind) {
@@ -2768,6 +4902,11 @@ public final class CleanerPanel extends LinearLayout {
             page.insNote.setText("右侧详情会随左侧选择更新；勾选只用于批量清理，不会切换正在查看的文件。");
             page.insDelete.setEnabled(false);
             page.insDelete.setAlpha(0.38f);
+            if (page.insPreviewWrap != null) page.insPreviewWrap.setVisibility(View.GONE);
+            if (page.insPreview != null) {
+                page.insPreview.setTag(null);
+                page.insPreview.setImageDrawable(null);
+            }
             return;
         }
         page.insType.setText(FILE_TITLES[kind - 1] + "  /  FILE INSPECTOR");
@@ -2797,18 +4936,34 @@ public final class CleanerPanel extends LinearLayout {
             page.insPackageBlock.setVisibility(View.GONE);
         }
         page.insPath.setText(item.path);
-        page.insNote.setText(kind == StorageScanner.KIND_APK
-                ? "删除只移除这个安装包文件，不会卸载已经安装的应用。"
-                : (kind == StorageScanner.KIND_VIDEO
-                ? "删除会移除这个视频文件；操作前请确认不再需要它。"
-                : "删除会永久移除这个大文件，不进入回收站；请先核对完整路径。"));
+        if (kind == StorageScanner.KIND_APK) {
+            page.insNote.setText("删除只移除这个安装包文件，不会卸载已经安装的应用。");
+        } else if (kind == StorageScanner.KIND_VIDEO) {
+            page.insNote.setText("删除会移除这个视频文件；操作前请确认不再需要它。");
+        } else if (kind == StorageScanner.KIND_IMAGE) {
+            page.insNote.setText("删除会移除这张图片；操作前请确认已备份或不再需要。");
+        } else if (kind == StorageScanner.KIND_MUSIC) {
+            page.insNote.setText("删除会移除这个音频文件；操作前请确认不再需要。");
+        } else {
+            page.insNote.setText("删除会永久移除这个大文件，不进入回收站；请先核对完整路径。");
+        }
+        if (page.insPreviewWrap != null && page.insPreview != null) {
+            if (kind == StorageScanner.KIND_IMAGE) {
+                page.insPreviewWrap.setVisibility(View.VISIBLE);
+                bindThumb(page.insPreview, item.path);
+            } else {
+                page.insPreviewWrap.setVisibility(View.GONE);
+                page.insPreview.setTag(null);
+                page.insPreview.setImageDrawable(null);
+            }
+        }
         page.insDelete.setEnabled(true);
         page.insDelete.setAlpha(1f);
     }
 
     private void showFileDetail(final int kind, final FileItem item) {
         StringBuilder msg = new StringBuilder();
-        String typeName = kind == StorageScanner.KIND_APK ? "安装包文件" : kind == StorageScanner.KIND_VIDEO ? "视频文件" : "其他大文件";
+        String typeName = FILE_TITLES[Math.max(0, Math.min(FILE_TITLES.length - 1, kind - 1))];
         msg.append("类型  ").append(typeName).append("\n");
         if (kind == StorageScanner.KIND_APK && item.apkLabel != null && !item.apkLabel.isEmpty()) {
             msg.append("解析名称  ").append(item.apkLabel).append("\n");
@@ -2897,8 +5052,9 @@ public final class CleanerPanel extends LinearLayout {
         }
         int removed = 0;
         long freed = 0;
-        final ArrayList<String> deletedVideos = new ArrayList<>();
+        final ArrayList<String> deletedMedia = new ArrayList<>();
         final ArrayList<String> failures = new ArrayList<>();
+        boolean mediaKind = kind == StorageScanner.KIND_VIDEO || kind == StorageScanner.KIND_IMAGE || kind == StorageScanner.KIND_MUSIC;
         for (FileItem item : chosen) {
             File file = item.file;
             if (file.isFile() && file.delete()) {
@@ -2906,7 +5062,7 @@ public final class CleanerPanel extends LinearLayout {
                 freed += item.size;
                 scanResult.listFor(kind).remove(item);
                 selectedSet(kind).remove(item.path);
-                if (kind == StorageScanner.KIND_VIDEO) deletedVideos.add(item.path);
+                if (mediaKind) deletedMedia.add(item.path);
             } else if (!file.exists()) {
                 removed++;
                 freed += item.size;
@@ -2916,10 +5072,10 @@ public final class CleanerPanel extends LinearLayout {
                 failures.add(item.name);
             }
         }
-        if (!deletedVideos.isEmpty()) {
+        if (!deletedMedia.isEmpty()) {
             try {
                 MediaScannerConnection.scanFile(host.getApplicationContext(),
-                        deletedVideos.toArray(new String[0]), null, null);
+                        deletedMedia.toArray(new String[0]), null, null);
             } catch (Throwable ignored) {}
         }
         updateHeader();
@@ -2978,6 +5134,11 @@ public final class CleanerPanel extends LinearLayout {
             scanningFiles = false;
             scanResult = null;
             clearSelections();
+            moveSourcesGeneration++;
+            moveSourcesLoading = false;
+            moveSourcesLoaded = false;
+            moveSources = new ArrayList<>();
+            moveSelected.clear();
         }
         usageGranted = newUsage;
         allFilesGranted = newFiles;
@@ -2990,8 +5151,8 @@ public final class CleanerPanel extends LinearLayout {
         if (!uiBuilt) return;
         updateHeader();
         updateNavCounts();
-        if (currentTab == TAB_OVERVIEW || currentTab == TAB_APPS
-                || currentTab == TAB_USAGE || currentTab == TAB_BATTERY) showTab(currentTab);
+        if (currentTab == TAB_OVERVIEW || currentTab == TAB_MOVE_FILES || currentTab == TAB_MOVE_APPS
+                || currentTab == TAB_APPS || currentTab == TAB_USAGE || currentTab == TAB_BATTERY) showTab(currentTab);
         else {
             for (int k = StorageScanner.KIND_APK; k <= StorageScanner.KIND_OTHER; k++) updateFilePage(k);
         }
@@ -3042,9 +5203,15 @@ public final class CleanerPanel extends LinearLayout {
     private void onRefreshClicked() {
         if (isBusy()) return;
         boolean started = false;
-        if (usageGranted) { startUsageScan(usagePeriod, usageSlotHour); started = true; }
+        if (usageGranted) { startUsageScan(usagePeriod, usageRangeStart, usageRangeEnd); started = true; }
         if (usageGranted && !appsLoading) { startAppsScan(); started = true; }
         if (allFilesGranted && !scanningFiles) { startFileScan(); started = true; }
+        if (currentTab == TAB_MOVE_FILES || currentTab == TAB_MOVE_APPS) {
+            if (currentTab == TAB_MOVE_FILES) reloadMoveSources(true);
+            checkMoveReminder();
+            refreshVisibleUi();
+            started = true;
+        }
         if (!started) {
             showTab(TAB_OVERVIEW);
             Toast.makeText(host, "先在总览中点『去授权』，或运行随包 ADB 授权脚本。", Toast.LENGTH_LONG).show();

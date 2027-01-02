@@ -36,6 +36,8 @@ final class FileItem {
 final class ScanResult {
     final List<FileItem> apks = new ArrayList<>();
     final List<FileItem> videos = new ArrayList<>();
+    final List<FileItem> images = new ArrayList<>();
+    final List<FileItem> musics = new ArrayList<>();
     final List<FileItem> otherBig = new ArrayList<>();
     int unreadableDirs;
     long elapsedMs;
@@ -43,6 +45,8 @@ final class ScanResult {
     List<FileItem> listFor(int kind) {
         if (kind == StorageScanner.KIND_APK) return apks;
         if (kind == StorageScanner.KIND_VIDEO) return videos;
+        if (kind == StorageScanner.KIND_IMAGE) return images;
+        if (kind == StorageScanner.KIND_MUSIC) return musics;
         return otherBig;
     }
 

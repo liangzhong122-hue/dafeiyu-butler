@@ -20,6 +20,8 @@ final class UsageBarChartView extends View {
     private String[] valueLabels = new String[0];
     private double[] values = new double[0];
     private int accent = UiKit.GOLD;
+    private int highlightIndex = -1;
+    private int highlightColor = UiKit.ACCENT;
 
     UsageBarChartView(Context context) {
         super(context);
@@ -37,10 +39,18 @@ final class UsageBarChartView extends View {
     }
 
     void setData(String[] labels, double[] values, String[] valueLabels, int accentColor) {
+        setData(labels, values, valueLabels, accentColor, -1, accentColor);
+    }
+
+    /** Draws the bar at highlightIndex with a distinct color (used for the system usage bar). */
+    void setData(String[] labels, double[] values, String[] valueLabels, int accentColor,
+                 int highlightIndex, int highlightColor) {
         this.labels = labels == null ? new String[0] : labels.clone();
         this.values = values == null ? new double[0] : values.clone();
         this.valueLabels = valueLabels == null ? new String[0] : valueLabels.clone();
         this.accent = accentColor;
+        this.highlightIndex = highlightIndex;
+        this.highlightColor = highlightColor;
         invalidate();
     }
 
@@ -68,13 +78,14 @@ final class UsageBarChartView extends View {
         float slot = (right - left) / count;
         float barWidth = Math.min(UiKit.dp(getContext(), 40), slot * 0.58f);
         float radius = Math.min(UiKit.dp(getContext(), 6), barWidth / 2f);
-        barPaint.setShader(new LinearGradient(0f, top, 0f, bottom,
-                UiKit.alpha(accent, 255), UiKit.alpha(accent, 120), Shader.TileMode.CLAMP));
 
         float valueSize = UiKit.dp(getContext(), 10.5f);
         float labelSize = UiKit.dp(getContext(), 10.5f);
         float minText = UiKit.dp(getContext(), 8);
         for (int i = 0; i < count; i++) {
+            int color = i == highlightIndex ? highlightColor : accent;
+            barPaint.setShader(new LinearGradient(0f, top, 0f, bottom,
+                    UiKit.alpha(color, 255), UiKit.alpha(color, 120), Shader.TileMode.CLAMP));
             float cx = left + slot * (i + 0.5f);
             double value = Math.max(0d, values[i]);
             float barHeight = value <= 0d ? 0f : Math.max(UiKit.dp(getContext(), 3),
@@ -89,7 +100,7 @@ final class UsageBarChartView extends View {
             }
 
             String valueText = valueLabels[i] == null ? "" : valueLabels[i];
-            valuePaint.setColor(accent);
+            valuePaint.setColor(color);
             valuePaint.setTextSize(valueSize);
             float valueWidth = valuePaint.measureText(valueText);
             float maxWidth = slot - UiKit.dp(getContext(), 2);
